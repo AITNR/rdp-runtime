@@ -37,6 +37,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Native ABI smoke failed' }
           python ./_yomori/winui3/tests/h264_decode_probe.py --dll "$work/native-out/freerdp3.dll"
           if ($LASTEXITCODE -ne 0) { throw 'Software decode smoke failed' }
+          ./_yomori/winui3/tests/gfx_caps_probe.ps1 -SdkRoot "$work/vcpkg-installed/x64-windows"
+          if ($LASTEXITCODE -ne 0) { throw 'Native GFX capability probe failed' }
           python -B test_offline.py --native "$work/native-out"
           if ($LASTEXITCODE -ne 0) { throw 'Offline consumer checks failed' }
       - name: Package one lockable candidate
@@ -115,7 +117,10 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $mo 'auto-mas-local-rdp.exe') -PathType Leaf)) {
             throw 'AUTO-MAS did not produce its host'
           }
-      - name: Save CI-only artifact (no release publication)
+      # Public repositories must never expose a plaintext binary candidate before redistribution review.
+      # Missing repository visibility also fails closed.
+      - name: Save binary candidate only in a private repository
+        if: ${{ github.event.repository.private == true && github.event.repository.visibility == 'private' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: rdp-runtime-0.1.0-rc.2-win-x64

@@ -54,3 +54,5 @@
     python -B test_offline.py --native NATIVE
 
 --windows-checkout-eol 仅用于审计旧 Windows 产物时在 Linux 临时复现补丁的换行。Windows 新生产流程直接核对其自己的源文件。数据文件 baseline-audit.json、patch-validation.txt、test-offline.txt 为本轮实际记录。
+
+预编译资产的发布边界、消费者校验和当前阻塞见 [Release 准备清单](docs/release-readiness.md)。
