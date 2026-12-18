@@ -1,0 +1,31 @@
+{
+  "amd64_dll_count": 13,
+  "clean_load_performed": false,
+  "declared_exports": 40,
+  "export_count": 40,
+  "mas_symbol_calls_checked": [
+    "ycn_rdp_avc444_active_v1",
+    "ycn_rdp_avc444_disable_v1",
+    "ycn_rdp_avc444_present_v1",
+    "ycn_rdp_avc444_release_v1",
+    "ycn_rdp_connect_ex2",
+    "ycn_rdp_copy_frame",
+    "ycn_rdp_decode_capabilities",
+    "ycn_rdp_diag",
+    "ycn_rdp_disconnect",
+    "ycn_rdp_send_key",
+    "ycn_rdp_send_keyboard_sync",
+    "ycn_rdp_send_mouse"
+  ],
+  "mas_types_checked": [
+    "ycn_rdp_params",
+    "ycn_rdp_callbacks"
+  ],
+  "upstream_pe_verifier_exit": 0,
+  "upstream_report_keys": [
+    "ok",
+    "problems",
+    "report"
+  ],
+  "windows_checkout_eol_recreated": true
+}

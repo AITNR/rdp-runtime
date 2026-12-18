@@ -1,0 +1,54 @@
+diff --git a/winui3/tools/build_native.ps1 b/winui3/tools/build_native.ps1
+index 1b26c73..279d171 100644
+--- a/winui3/tools/build_native.ps1
++++ b/winui3/tools/build_native.ps1
+@@ -9,6 +9,9 @@ param(
+   [string]$Triplet = 'x64-windows',
+   [string]$Configuration = 'Release',
+   [string]$PythonExe = '',
++  [string]$RdpRuntimeBundle = '',
++  [string]$RdpRuntimeSha256 = '',
++  [string]$RdpRuntimeTool = '',
+   [switch]$SkipInstall,
+   [switch]$InstallOnly,
+   [switch]$Clean,
+@@ -156,6 +159,39 @@ if (-not $RepoRoot) {
+ }
+ $RepoRoot = Get-FullPath $RepoRoot
+ 
++# Experimental CI-only consumer. The original vendored path stays the default.
++if ($RdpRuntimeBundle -or $RdpRuntimeSha256 -or $RdpRuntimeTool) {
++  if (-not $RdpRuntimeBundle -or -not $RdpRuntimeSha256 -or -not $RdpRuntimeTool -or -not $OutDir) {
++    throw '实验运行时要求 -RdpRuntimeBundle、-RdpRuntimeSha256、-RdpRuntimeTool 和空 -OutDir 同时提供'
++  }
++  if ($env:GITHUB_ACTIONS -ne 'true' -or $Triplet -ne 'x64-windows' -or $Configuration -ne 'Release') {
++    throw '共享运行时实验只在 Windows x64 Release 的 GitHub Actions 中启用'
++  }
++  if ($SkipInstall -or $InstallOnly -or $Clean -or $NoCleanLoad -or $DryRun -or $PrintCacheKey) {
++    throw '共享运行时实验不混用源码维护开关'
++  }
++  $OutDir = Get-FullPath $OutDir
++  if (-not $OutDir.StartsWith($RepoRoot.TrimEnd('\', '/') + '\', [StringComparison]::OrdinalIgnoreCase)) {
++    throw '实验产物仅能写到仓库工作区内的新目录'
++  }
++  if (-not $PythonExe) { $PythonExe = (Get-Command python -CommandType Application | Select-Object -First 1).Source }
++  Invoke-BuildCommand 'rdp-runtime.stage' $PythonExe @(
++    '-B', $RdpRuntimeTool, 'stage', '--bundle', $RdpRuntimeBundle,
++    '--sha256', $RdpRuntimeSha256, '--layout', 'yomori', '--out', $OutDir
++  )
++  # Keep Yomori's own native import-closure and clean-load checks. Patch bytes
++  # must match; a package produced from another baseline is rejected, not mixed.
++  Invoke-BuildCommand 'rdp-runtime.verify-yomori' $PythonExe @(
++    '-B', (Join-Path $RepoRoot 'winui3/tools/verify_native_runtime.py'),
++    '--dir', $OutDir, '--require-ffmpeg', '--expect-hwaccel', '--expect-ycn-h264-api',
++    '--forbid-system-gpu', '--allow-vc-runtime-external', '--clean-load',
++    '--capabilities', (Join-Path $OutDir 'ycn_rdp.capabilities.json'),
++    '--lock', (Join-Path $RepoRoot 'winui3/native-deps/native-deps.lock.json'),
++    '--patches-dir', (Join-Path $RepoRoot 'winui3/native-deps/patches')
++  )
++  return
++}
++
+ if (-not $VcpkgRoot) {
+   if ($env:VCPKG_ROOT) {
+     $VcpkgRoot = $env:VCPKG_ROOT

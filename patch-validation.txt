@@ -1,0 +1,3 @@
+mas 基线 7f295226ea8e102cd4bcc924c432116aa7b9c0a0：补丁还原、独立试应用、再次应用、diff --check 均通过。
+yomori 基线 f25b29810bbb0a1f63aba0550e485e8d408ffe1e：补丁还原、独立试应用、再次应用、diff --check 均通过。
+已审计的历史 CI ZIP SHA256：8d50b9e9d48a4aa9082ca9df6b429d17cc8e2a629f6778b925ee57a83a6e2491
