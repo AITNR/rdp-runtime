@@ -1,0 +1,69 @@
+{
+  "arch": "win-x64",
+  "bridge_decode_abi": 1,
+  "exports": [
+    "ycn_rdp_avc444_active_v1",
+    "ycn_rdp_avc444_disable_v1",
+    "ycn_rdp_avc444_present_sample_v1",
+    "ycn_rdp_avc444_present_v1",
+    "ycn_rdp_avc444_release_v1",
+    "ycn_rdp_connect",
+    "ycn_rdp_connect_ex",
+    "ycn_rdp_connect_ex2",
+    "ycn_rdp_copy_frame",
+    "ycn_rdp_copy_frame_strided",
+    "ycn_rdp_decode_api_version",
+    "ycn_rdp_decode_capabilities",
+    "ycn_rdp_diag",
+    "ycn_rdp_dirty_ack",
+    "ycn_rdp_dirty_api_version",
+    "ycn_rdp_dirty_attach",
+    "ycn_rdp_dirty_copy_pending",
+    "ycn_rdp_dirty_detach",
+    "ycn_rdp_disconnect",
+    "ycn_rdp_disconnect_with_diagnostics_v1",
+    "ycn_rdp_dvc_names",
+    "ycn_rdp_get_connect_diagnostics_v1",
+    "ycn_rdp_get_decode_probe_diagnostics_v1",
+    "ycn_rdp_get_muted",
+    "ycn_rdp_get_teardown_diagnostics_v1",
+    "ycn_rdp_gfx_state",
+    "ycn_rdp_grab_frame",
+    "ycn_rdp_graphics_settings_probe",
+    "ycn_rdp_last_error",
+    "ycn_rdp_selftest_mute",
+    "ycn_rdp_send_key",
+    "ycn_rdp_send_keyboard_sync",
+    "ycn_rdp_send_mouse",
+    "ycn_rdp_set_decode_paused",
+    "ycn_rdp_set_decode_paused_v1",
+    "ycn_rdp_set_muted",
+    "ycn_rdp_set_session_decode_paused",
+    "ycn_rdp_set_session_decode_paused_v1",
+    "ycn_rdp_suppress_output",
+    "ycn_rdp_version"
+  ],
+  "schema": 1,
+  "structs": {
+    "ycn_rdp_callbacks": {
+      "bytes": 40,
+      "offsets": {
+        "on_connected": 0,
+        "on_disconnected": 24,
+        "on_error": 32
+      }
+    },
+    "ycn_rdp_params": {
+      "bytes": 72,
+      "offsets": {
+        "allow_selfsigned": 56,
+        "desktop_width": 40,
+        "host": 0,
+        "password": 32,
+        "port": 8,
+        "use_gfx": 64,
+        "username": 16
+      }
+    }
+  }
+}

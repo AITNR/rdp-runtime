@@ -12,7 +12,9 @@ import sys
 import tempfile
 import zipfile
 
-VERSION = "0.1.0-rc.1"
+VERSION = "0.1.0-rc.2"
+BRIDGE_ABI = 1
+ABI_LOCK = Path(__file__).with_name("abi-lock.json")
 YOMORI = "f25b29810bbb0a1f63aba0550e485e8d408ffe1e"
 MAS = "7f295226ea8e102cd4bcc924c432116aa7b9c0a0"
 VCPKG = "10541e317a660f4165ba4ac2851ab54a8d4577b1"
@@ -34,7 +36,7 @@ FILES = ({"runtime/" + x for x in NATIVE_FILES}
          | {"licenses/" + x for x in LICENSES | {"Yomori-GPL-3.0.txt"}}
          | {"sdk/include/ycn_rdp.h", "sdk/include/cjson/cJSON.h", "sdk/lib/ycn_rdp.lib",
             "sdk/lib/cjson.lib", "native-deps.lock.json", "runtime-pe-verification.json",
-            "build-origin.json"})
+            "build-origin.json", "abi-lock.json"})
 LIMIT = 192 * 1024 * 1024
 
 
@@ -58,6 +60,17 @@ def jb(data):
 def read(p):
     need(p.is_file() and not p.is_symlink(), f"not a regular file: {p}")
     return p.read_bytes()
+
+
+def lock_data():
+    raw = read(ABI_LOCK)
+    lock = jd(raw)
+    need(lock.get("bridge_decode_abi") == BRIDGE_ABI and lock.get("schema") == 1
+         and lock.get("arch") == "win-x64", "incompatible local ABI lock")
+    exports = lock.get("exports", [])
+    need(len(exports) == len(set(exports)) and ABI_Y | ABI_M <= set(exports),
+         "invalid local ABI-lock export inventory")
+    return raw, set(exports)
 
 
 def git(path, *cmd):
@@ -178,8 +191,9 @@ def audit(yomori, native, mas=None, clean=False, windows_checkout_eol=False):
     header = read(yomori / NATIVE / "ycn_rdp.h").decode()
     exports = pe_exports(read(native / "ycn_rdp.dll"))
     declared = set(functions(header))
-    need(ABI_Y | ABI_M <= declared <= exports,
-         f"missing header or DLL exports: {sorted((ABI_Y | ABI_M | declared) - exports)}")
+    _, locked = lock_data()
+    need(declared == locked, f"header ABI differs from lock: {sorted(declared ^ locked)}")
+    need(exports == locked, f"DLL ABI differs from lock: {sorted(exports ^ locked)}")
     mas_calls = compare_mas(mas, header) if mas else []
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "pe.json"
@@ -212,8 +226,10 @@ def audit(yomori, native, mas=None, clean=False, windows_checkout_eol=False):
 def check_sdk(files):
     for x in DLLS:
         pe_exports(files["runtime/" + x])
-    need(ABI_M | ABI_Y <= pe_exports(files["runtime/ycn_rdp.dll"]), "missing bridge export")
-    need(ABI_M | ABI_Y <= imports(files["sdk/lib/ycn_rdp.lib"], "ycn_rdp.dll"), "missing bridge SDK import")
+    lock, exports = lock_data()
+    need(files["abi-lock.json"] == lock, "bundle ABI lock differs from the consumer lock")
+    need(exports == pe_exports(files["runtime/ycn_rdp.dll"]), "bridge exports differ from ABI lock")
+    need(exports <= imports(files["sdk/lib/ycn_rdp.lib"], "ycn_rdp.dll"), "missing bridge SDK import")
     need("cJSON_Parse" in imports(files["sdk/lib/cjson.lib"], "cjson.dll"), "missing cJSON SDK import")
     caps_ok(jd(files["runtime/ycn_rdp.capabilities.json"]))
 
@@ -246,7 +262,8 @@ def read_zip(bundle, expected):
 
 
 def identity():
-    return {"schema": 1, "version": VERSION, "arch": "win-x64", "yomori": YOMORI,
+    return {"schema": 2, "version": VERSION, "bridge_decode_abi": BRIDGE_ABI,
+            "arch": "win-x64", "yomori": YOMORI, "freerdp_commit": FREERDP,
             "vcpkg": VCPKG, "freerdp": "3.32.0", "ffmpeg": "9.0.2"}
 
 
@@ -285,7 +302,8 @@ def pack(a):
                   "sdk/lib/ycn_rdp.lib": read(a.bridge_lib),
                   "sdk/lib/cjson.lib": read(a.vcpkg_install / "lib/cjson.lib"),
                   "native-deps.lock.json": read(a.yomori / "winui3/native-deps/native-deps.lock.json"),
-                  "runtime-pe-verification.json": jb(report), "build-origin.json": jb(origins)})
+                  "runtime-pe-verification.json": jb(report), "build-origin.json": jb(origins),
+                  "abi-lock.json": lock_data()[0]})
     check_sdk(files)
     # Don't make the candidate visible until it has passed re-open and hash verification.
     with tempfile.TemporaryDirectory(prefix=".rdp-pack-", dir=a.out.parent) as tmp:
@@ -302,7 +320,8 @@ def pack(a):
 def stage(a):
     files = read_zip(a.bundle, a.sha256)
     out = a.out
-    need(not out.is_symlink() and (not out.exists() or (out.is_dir() and not any(out.iterdir()))),
+    need(not out.is_symlink() and not out.is_junction()
+         and (not out.exists() or (out.is_dir() and not any(out.iterdir()))),
          "refusing to overlay a non-empty or linked directory")
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".rdp-stage-", dir=out.parent) as tmp:
@@ -322,6 +341,29 @@ def stage(a):
     print(f"validated {VERSION}; {a.layout} layout staged")
 
 
+def verify_stage(a):
+    """Verify every staged byte against the authorized bundle; allow consumer-owned extras."""
+    files = read_zip(a.bundle, a.sha256)
+    faults = []
+    count = 0
+    for name, data in sorted(files.items()):
+        if a.layout == "yomori" and not name.startswith("runtime/"):
+            continue
+        if a.layout == "app" and not (name.startswith("runtime/") and name.endswith(".dll")):
+            continue
+        relative = PurePosixPath(name).name if a.layout in ("yomori", "app") else name
+        path = a.out.joinpath(*PurePosixPath(relative).parts)
+        count += 1
+        if not path.is_file() or path.is_symlink():
+            faults.append(f"missing or linked: {relative}")
+        else:
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != sha(data):
+                    faults.append(f"hash mismatch: {relative}")
+    need(not faults, "staged files differ: " + "; ".join(faults))
+    print(f"verified {count} files against {VERSION} bundle ({a.layout})")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="action", required=True)
@@ -337,11 +379,13 @@ def main(argv=None):
         else:
             for flag in ("--bridge-lib", "--vcpkg-install", "--out"):
                 a.add_argument(flag, type=Path, required=True)
-    a = sub.add_parser("stage")
-    a.add_argument("--bundle", type=Path, required=True)
-    a.add_argument("--sha256", required=True)
-    a.add_argument("--layout", choices=("yomori", "sdk"), required=True)
-    a.add_argument("--out", type=Path, required=True)
+    for action in ("stage", "verify-stage"):
+        a = sub.add_parser(action)
+        a.add_argument("--bundle", type=Path, required=True)
+        a.add_argument("--sha256", required=True)
+        a.add_argument("--layout", choices=("yomori", "sdk", "app") if action == "verify-stage"
+                       else ("yomori", "sdk"), required=True)
+        a.add_argument("--out", type=Path, required=True)
     n = p.parse_args(argv)
     try:
         if n.action == "audit":
@@ -351,8 +395,10 @@ def main(argv=None):
             print(result.decode(), end="")
         elif n.action == "pack":
             pack(n)
-        else:
+        elif n.action == "stage":
             stage(n)
+        else:
+            verify_stage(n)
     except (ValueError, OSError, KeyError, struct.error, zipfile.BadZipFile,
             subprocess.CalledProcessError) as exc:
         print(f"rdp-runtime: {exc}", file=sys.stderr)

@@ -37,6 +37,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Native ABI smoke failed' }
           python ./_yomori/winui3/tests/h264_decode_probe.py --dll "$work/native-out/freerdp3.dll"
           if ($LASTEXITCODE -ne 0) { throw 'Software decode smoke failed' }
+          python -B test_offline.py --native "$work/native-out"
+          if ($LASTEXITCODE -ne 0) { throw 'Offline consumer checks failed' }
       - name: Package one lockable candidate
         shell: pwsh
         run: |
@@ -48,13 +50,25 @@ jobs:
             if ($hits.Count -ne 1) { throw 'Cannot uniquely resolve built import library' }
             $bridge = $hits[0].FullName
           }
-          python -B runtime.py pack --yomori _yomori --mas _mas --native "$work/native-out" --bridge-lib $bridge --vcpkg-install "$work/vcpkg-installed/x64-windows" --out output/rdp-runtime-0.1.0-rc.1-win-x64.zip
+          python -B runtime.py pack --yomori _yomori --mas _mas --native "$work/native-out" --bridge-lib $bridge --vcpkg-install "$work/vcpkg-installed/x64-windows" --out output/rdp-runtime-0.1.0-rc.2-win-x64.zip
           if ($LASTEXITCODE -ne 0) { throw 'Runtime producer rejected the candidate' }
+      - name: Run ABI check using the real SDK import library
+        shell: pwsh
+        run: |
+          $archive = (Resolve-Path 'output/rdp-runtime-0.1.0-rc.2-win-x64.zip').Path
+          $sha = (Get-Content 'output/rdp-runtime-0.1.0-rc.2-win-x64.zip.sha256').Split(' ')[0]
+          $stage = Join-Path $env:RUNNER_TEMP 'rdp-sdk-abi-check'
+          python -B runtime.py stage --bundle $archive --sha256 $sha --layout sdk --out $stage
+          if ($LASTEXITCODE -ne 0) { throw 'Independent SDK staging failed' }
+          ./tests/native_abi.ps1 -HeaderDir "$stage/sdk/include" -RuntimeDir "$stage/runtime" -ImportLibrary "$stage/sdk/lib/ycn_rdp.lib"
+          if ($LASTEXITCODE -ne 0) { throw 'Independent SDK link/load failed' }
+          python -B runtime.py verify-stage --bundle $archive --sha256 $sha --layout sdk --out $stage
+          if ($LASTEXITCODE -ne 0) { throw 'SDK staged files changed' }
       - name: Verify both consumers against the same ZIP
         shell: pwsh
         run: |
-          $archive = (Resolve-Path 'output/rdp-runtime-0.1.0-rc.1-win-x64.zip').Path
-          $sha = (Get-Content 'output/rdp-runtime-0.1.0-rc.1-win-x64.zip.sha256').Split(' ')[0]
+          $archive = (Resolve-Path 'output/rdp-runtime-0.1.0-rc.2-win-x64.zip').Path
+          $sha = (Get-Content 'output/rdp-runtime-0.1.0-rc.2-win-x64.zip.sha256').Split(' ')[0]
           $tool = (Resolve-Path 'runtime.py').Path
           $yp = (Resolve-Path 'patches/yomori-f25b298-opt-in.patch').Path
           $mp = (Resolve-Path 'patches/auto-mas-7f295226-opt-in.patch').Path
@@ -64,14 +78,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'AUTO-MAS patch does not apply' }
           $root = (Resolve-Path '_yomori').Path
           ./_yomori/winui3/tools/build_native.ps1 -OutDir "$root/experimental-native" -RdpRuntimeBundle $archive -RdpRuntimeSha256 $sha -RdpRuntimeTool $tool
+          if ($LASTEXITCODE -ne 0) { throw 'Yomori consumer staging failed' }
           $mw = Join-Path $env:RUNNER_TEMP 'mas-rdp-experimental-work'
           $mo = Join-Path $env:RUNNER_TEMP 'mas-rdp-experimental-output'
           ./_mas/native/local-rdp/build.ps1 -OutputDirectory $mo -WorkDirectory $mw -RdpRuntimeBundle $archive -RdpRuntimeSha256 $sha -RdpRuntimeTool $tool
-          $names = @('ycn_rdp.dll', 'freerdp3.dll', 'freerdp-client3.dll', 'winpr3.dll')
-          foreach ($name in $names) {
-            $yh = (Get-FileHash -LiteralPath (Join-Path "$root/experimental-native" $name)).Hash
-            $mh = (Get-FileHash -LiteralPath (Join-Path $mo $name)).Hash
-            if ($yh -ne $mh) { throw "Consumers don't share $name" }
+          if ($LASTEXITCODE -ne 0) { throw 'AUTO-MAS consumer build failed' }
+          foreach ($location in @("$root/experimental-native", $mo)) {
+            python -B runtime.py verify-stage --bundle $archive --sha256 $sha --layout app --out $location
+            if ($LASTEXITCODE -ne 0) { throw "One or more runtime DLLs differ: $location" }
           }
           if (-not (Test-Path -LiteralPath (Join-Path $mo 'auto-mas-local-rdp.exe') -PathType Leaf)) {
             throw 'AUTO-MAS did not produce its host'
@@ -79,7 +93,7 @@ jobs:
       - name: Save CI-only artifact (no release publication)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: rdp-runtime-0.1.0-rc.1-win-x64
+          name: rdp-runtime-0.1.0-rc.2-win-x64
           path: output/
           if-no-files-found: error
           retention-days: 7

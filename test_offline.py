@@ -34,7 +34,8 @@ class RuntimeOffline(unittest.TestCase):
         self.payload = {f: b"test-only fixture\n" for f in r.FILES}
         for n in r.NATIVE_FILES:
             self.payload["runtime/" + n] = r.read(native / n)
-        self.payload["sdk/lib/ycn_rdp.lib"] = fake_import("ycn_rdp.dll", sorted(r.ABI_M | r.ABI_Y))
+        self.payload["sdk/lib/ycn_rdp.lib"] = fake_import("ycn_rdp.dll", sorted(r.lock_data()[1]))
+        self.payload["abi-lock.json"] = r.lock_data()[0]
         self.payload["sdk/lib/cjson.lib"] = fake_import("cjson.dll", ["cJSON_Parse"])
         self.zip = self.root / "test-only.zip"
         r.compose_zip(self.payload, self.zip)
@@ -89,6 +90,45 @@ class RuntimeOffline(unittest.TestCase):
         r.compose_zip(self.payload, target)
         with self.assertRaisesRegex(ValueError, "missing bridge SDK import"):
             self.stage(bundle=target, sha=r.sha(target.read_bytes()))
+
+    def test_manifest_version_rejected(self):
+        altered = self.root / "old.zip"
+        with zipfile.ZipFile(self.zip) as src, zipfile.ZipFile(altered, "w") as dst:
+            for name in src.namelist():
+                data = src.read(name)
+                if name == "manifest.json":
+                    m = r.jd(data)
+                    m["version"] = "0.1.0-rc.1"
+                    data = r.jb(m)
+                dst.writestr(name, data)
+        with self.assertRaisesRegex(ValueError, "unexpected source/version/architecture"):
+            self.stage(bundle=altered, sha=r.sha(altered.read_bytes()))
+
+    def test_stale_lock_rejected_even_with_valid_outer_hash(self):
+        target = self.root / "old-lock.zip"
+        self.payload["abi-lock.json"] = b'{"schema": 1, "bridge_decode_abi": 2}'
+        r.compose_zip(self.payload, target)
+        with self.assertRaisesRegex(ValueError, "bundle ABI lock differs"):
+            self.stage(bundle=target, sha=r.sha(target.read_bytes()))
+
+    def test_checks_all_staged_dlls_not_just_bridge_and_freerdp(self):
+        out = self.root / "native"
+        self.stage(layout="yomori", out=out)
+        args = types.SimpleNamespace(bundle=self.zip, sha256=self.digest, out=out, layout="yomori")
+        r.verify_stage(args)
+        (out / "swresample-7.dll").write_bytes(b"replaced")
+        (out / "z.dll").unlink()
+        with self.assertRaisesRegex(ValueError, r"hash mismatch: swresample-7.dll; missing or linked: z.dll"):
+            r.verify_stage(args)
+
+    def test_stage_commit_failure_never_exposes_partial_files(self):
+        from unittest.mock import patch
+        out = self.root / "not-committed"
+        with patch.object(Path, "rename", side_effect=OSError("injected commit failure")):
+            with self.assertRaisesRegex(OSError, "injected commit failure"):
+                self.stage(out=out)
+        self.assertFalse(out.exists())
+        self.assertFalse(list(self.root.glob(".rdp-stage-*")))
 
     def test_stale_architecture_rejected(self):
         target = self.root / "arch.zip"
