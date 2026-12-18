@@ -1,0 +1,899 @@
+# CI test packages only. Packaging stages follow the source workflows at the checked-out SHAs.
+name: Shared FreeRDP rc.2 Windows test packages
+'on':
+  push:
+    branches:
+    - test/rc2-consumer-packages
+    paths:
+    - .github/workflows/rc2-consumer-packages.yml
+    - tools/Seal-Test-Package.ps1
+    - tools/verify-test-portable.py
+permissions:
+  contents: read
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
+  RDP_SHA: 23283331df470fe7b1726982d000fc3cb6b554691642632e304e695535f5de1b
+jobs:
+  yomori:
+    name: Yomori x64 installer and portable
+    runs-on: windows-latest
+    timeout-minutes: 70
+    env:
+      NUGET_PACKAGES: ${{ github.workspace }}\.nuget
+      RdpWrapperPackageDir: ${{ github.workspace }}/rdp-wrapper-component
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: AITNR/Yomori
+        ref: f25b29810bbb0a1f63aba0550e485e8d408ffe1e
+        fetch-depth: 0
+        persist-credentials: false
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: Yomori-core/rdp-runtime
+        ref: c0be353d4fd85c9eb0af880a74038f5ab278b9f0
+        fetch-depth: 1
+        persist-credentials: false
+        path: _runtime_upstream
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: Yomori-core/rdp-runtime
+        ref: ${{ github.sha }}
+        fetch-depth: 1
+        persist-credentials: false
+        path: _package_ci
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      with:
+        python-version: '3.12'
+    - name: Download and verify the published rc.2 ZIP
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $zip = Join-Path $env:RUNNER_TEMP 'rdp-runtime-0.1.0-rc.2-win-x64.zip'
+        Invoke-WebRequest -Uri 'https://github.com/Yomori-core/rdp-runtime/releases/download/v0.1.0-rc.2/rdp-runtime-0.1.0-rc.2-win-x64.zip' -OutFile $zip -MaximumRetryCount 3
+        if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $env:RDP_SHA) { throw 'Shared RDP Release ZIP hash differs' }
+        $tool = (Resolve-Path '_runtime_upstream/runtime.py').Path
+        "RDP_ZIP=$zip" >> $env:GITHUB_ENV
+        "RDP_TOOL=$tool" >> $env:GITHUB_ENV
+    - uses: actions/setup-dotnet@d4c94342e560b34958eacfc5d055d21461ed1c5d
+      with:
+        dotnet-version: 8.0.x
+    - name: Stage the verified shared runtime in the Yomori project
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if ((git rev-parse HEAD).Trim() -ne 'f25b29810bbb0a1f63aba0550e485e8d408ffe1e') { throw 'Unexpected Yomori commit' }
+        $patch = (Resolve-Path '_runtime_upstream/patches/yomori-f25b298-opt-in.patch').Path
+        git apply --cached --3way $patch
+        if ($LASTEXITCODE -ne 0) { throw 'Yomori opt-in patch failed' }
+        git checkout-index -f -- winui3/tools/build_native.ps1
+        if ($LASTEXITCODE -ne 0) { throw 'Yomori opt-in checkout failed' }
+        $native = Join-Path $env:GITHUB_WORKSPACE 'winui3/src/Yomori.RdpNative/build/Release'
+        ./winui3/tools/build_native.ps1 -OutDir $native -RdpRuntimeBundle $env:RDP_ZIP -RdpRuntimeSha256 $env:RDP_SHA -RdpRuntimeTool $env:RDP_TOOL
+        if (-not $?) { throw 'Shared runtime stage failed; no vendored fallback' }
+        python -B winui3/tests/native_decode_checks.py --dll "$native/ycn_rdp.dll" --policy 2
+        if ($LASTEXITCODE -ne 0) { throw 'Yomori shared bridge smoke failed' }
+        python -B winui3/tests/h264_decode_probe.py --dll "$native/freerdp3.dll"
+        if ($LASTEXITCODE -ne 0) { throw 'FreeRDP shared software decode failed' }
+    - name: 计算版本号
+      id: ver
+      shell: pwsh
+      run: |
+        # 调用方给了号就用（正式版发布）；没给就自己算（CI 测试版）。
+        #
+        # 测试版的版本号必须**永远大于最新正式版** —— 否则「检查更新」把测试版当成旧版：
+        # 早先写死的 2.0.0-dev.<构建号>，在正式版过了 2.0 之后（v2.1.0 起）就永远比正式版小，
+        # 于是装了测试版的人点检查更新只会看到「更旧」，装了正式版的人切到测试版通道也拿不到更新。
+        #
+        # 现在的规则：取已有正式版 tag 里最大的 vX.Y.Z，修订号 +1，
+        # 再挂 -dev.<构建号>：v2.4.0 → 2.4.1-dev.412。下次发 v2.4.1 时 CI 自动变 2.4.2-dev.N，
+        # 始终压住任何已发布的正式版。一份正式版都没发过时从 2.0.1 起。
+        $v = "".Trim().TrimStart('v', 'V')
+        if ([string]::IsNullOrEmpty($v)) {
+          $best = $null
+          foreach ($t in (git tag --list 'v*')) {
+            if ($t -match '^v(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.]+)?$') {
+              $cand = [version]("{0}.{1}.{2}" -f $Matches[1], $Matches[2], $Matches[3])
+              if (($null -eq $best) -or ($cand -gt $best)) { $best = $cand }
+            }
+          }
+          $base = if ($best) { "{0}.{1}.{2}" -f $best.Major, $best.Minor, ($best.Build + 1) } else { "2.0.1" }
+          $v = "$base-dev.${{ github.run_number }}"
+          $latestLabel = if ($best) { "v$best" } else { "（还没有）" }
+          Write-Host "最新正式版：$latestLabel"
+        }
+        "version=$v" >> $env:GITHUB_OUTPUT
+        Write-Host "本次版本：$v"
+    - name: 检查 WinUI 日志路径覆盖
+      shell: pwsh
+      run: |
+        ./winui3/tools/Test-WinUiLogCoverageFixtures.ps1
+        ./winui3/tools/Test-WinUiLogCoverage.ps1 -Check
+    - name: 构建 UU 修复载荷
+      shell: pwsh
+      run: |
+        cmake -S winui3/src/Yomori.UuFix.Native -B .uufix-build -A x64
+        if ($LASTEXITCODE -ne 0) { throw "配置 UuFix 失败" }
+        cmake --build .uufix-build --config Release
+        if ($LASTEXITCODE -ne 0) { throw "构建 UuFix 失败" }
+
+        $dst = 'winui3/src/Yomori.UuFix.Native/build/Release'
+        New-Item -ItemType Directory -Force $dst | Out-Null
+        Copy-Item '.uufix-build/Release/uu_session_fix.dll' $dst -Force
+
+        $dll = Join-Path $dst 'uu_session_fix.dll'
+        if (-not (Test-Path $dll)) { throw "UuFix 没有产出 uu_session_fix.dll" }
+        Get-ChildItem $dst | Select-Object Name, Length
+    - name: 验证内嵌 RDP 编解码和输入诊断
+      shell: pwsh
+      run: |
+        dotnet run --project winui3/tests/DecodeChecks/DecodeChecks.csproj --configuration Release
+        if ($LASTEXITCODE -ne 0) { throw '内嵌 RDP 编解码或输入诊断回归失败' }
+    - name: 从源码构建随包 RDP Wrapper
+      shell: pwsh
+      run: |
+        cmake -S winui3/third_party/rdpwrap -B rdp-wrapper-build -A x64
+        if ($LASTEXITCODE -ne 0) { throw 'RDP Wrapper 配置失败' }
+        cmake --build rdp-wrapper-build --config Release
+        if ($LASTEXITCODE -ne 0) { throw 'RDP Wrapper 构建失败' }
+        python winui3/tools/package_rdp_wrapper.py `
+          rdp-wrapper-build/Release/rdpwrap.dll $env:RdpWrapperPackageDir 'f25b29810bbb0a1f63aba0550e485e8d408ffe1e' $env:GITHUB_RUN_ID
+        if ($LASTEXITCODE -ne 0) { throw 'RDP Wrapper 产物检查失败' }
+    - name: 编译（Release / x64）
+      shell: pwsh
+      run: |
+        $outDir = (Join-Path $env:GITHUB_WORKSPACE 'ci-build').Replace('\', '/') + '/'
+        dotnet build winui3/src/Yomori.App/Yomori.App.csproj `
+          -c Release -p:Platform=x64 -p:Version=${{ steps.ver.outputs.version }} -p:OutDir=$outDir
+        if ($LASTEXITCODE -ne 0) { throw '主控构建失败' }
+
+        # 外置 UI 看门狗：独立进程，抓主控端假死现场。
+        # 为什么单独一个工程：主控端 manifest 是 requireAdministrator（编译期静态、
+        # 没法按参数豁免），共用同一个 exe 会让看门狗每次启动都弹 UAC。
+        dotnet build winui3/src/Yomori.Watchdog/Yomori.Watchdog.csproj `
+          -c Release -p:Platform=x64 -p:Version=${{ steps.ver.outputs.version }} -p:OutDir=$outDir
+        if ($LASTEXITCODE -ne 0) { throw '外置看门狗构建失败' }
+        & (Join-Path $outDir 'Yomori.Watchdog.exe') --dump-self-test
+        if ($LASTEXITCODE -ne 0) { throw '小型转储现场自测失败' }
+    - name: 发布（自包含，带 .NET 运行时）
+      shell: pwsh
+      run: |
+        $pub = Join-Path $env:GITHUB_WORKSPACE 'ci-publish'
+        dotnet publish winui3/src/Yomori.App/Yomori.App.csproj `
+          -c Release -p:Platform=x64 -p:Version=${{ steps.ver.outputs.version }} `
+          -r win-x64 --self-contained true -o $pub
+    - name: 构建 Rust 会话代理
+      shell: pwsh
+      run: |
+        cargo build --release --manifest-path winui3/agent-rs/Cargo.toml
+        if ($LASTEXITCODE -ne 0) { throw 'Rust 代理构建失败' }
+
+        # 产物名是 yomori-agent.exe（Cargo 不允许 crate 名带点号），
+        # 打包时会被重命名为 Yomori.Agent.exe —— 与部署侧常量同名。
+        $exe = 'winui3/agent-rs/target/release/yomori-agent.exe'
+        if (-not (Test-Path $exe)) { throw "Rust 代理产物缺失：$exe" }
+
+        # Rust 的 MSVC 构建将大部分诊断信息写进旁置 PDB，发布包仍只带小体积 EXE。
+        # 超过上限时在打包阶段报错，不把体积异常的载荷发布给用户。
+        $kb = (Get-Item $exe).Length / 1KB
+        if ($kb -gt 5120) { throw ("Rust 代理产物 {0:N0} KB，超出静态 CRT 单文件的合理范围" -f $kb) }
+        Write-Host ("Rust 代理产物 {0:N0} KB" -f $kb)
+
+        # 必须是窗口子系统（PE Subsystem=2）。cargo 默认给 3（控制台），那种产物被
+        # 计划任务/启动项拉起时，会在目标账户桌面上开一个全黑的终端窗口 —— 关掉它
+        # 等于杀掉代理（2026-12-01 现场踩过）。冒烟里也有这条断言，但冒烟只在开发机
+        # 上跑，真正决定用户装到的是什么的是这一步。
+        # 读 PE 头就三个数字，不用 dumpbin（runner 上不一定有）。
+        $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe))
+        $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+        $subsystem = [BitConverter]::ToUInt16($bytes, $pe + 24 + 68)
+        if ($subsystem -ne 2) {
+          throw ("Rust 代理子系统 = $subsystem（期望 2 窗口子系统）—— 目标账户桌面会挂一个黑色终端")
+        }
+        Write-Host 'Rust 代理子系统 = 2（窗口，不会弹控制台）'
+    - name: 确认各组件的调试符号齐全
+      shell: pwsh
+      run: |
+        $symbols = @('ci-build/Yomori.pdb', 'winui3/agent-rs/target/release/yomori_agent.pdb', 'winui3/src/Yomori.RdpNative/build/Release/ycn_rdp.pdb')
+        if ('true' -eq 'true') { $symbols += 'ci-publish/Yomori.pdb' }
+        foreach ($file in $symbols) {
+          if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "缺少调试符号：$file" }
+        }
+        $native = 'winui3/src/Yomori.RdpNative/build/Release'
+        python winui3/tools/verify_native_symbols.py "$native/ycn_rdp.dll" "$native/ycn_rdp.pdb"
+        if ($LASTEXITCODE -ne 0) { throw '原生桥接 DLL 和 PDB 不匹配' }
+        $rust = 'winui3/agent-rs/target/release'
+        python winui3/tools/verify_native_symbols.py "$rust/yomori-agent.exe" "$rust/yomori_agent.pdb"
+        if ($LASTEXITCODE -ne 0) { throw 'Rust 代理 EXE 和 PDB 不匹配' }
+        foreach ($dir in @('ci-build', 'ci-publish')) {
+          if ($dir -eq 'ci-publish' -and 'true' -ne 'true') { continue }
+          python winui3/tools/verify_native_symbols.py "$dir/Yomori.dll" "$dir/Yomori.pdb"
+          if ($LASTEXITCODE -ne 0) { throw "主控程序集和 PDB 不匹配：$dir" }
+        }
+    - name: 校验 UU 修复载荷已进产物
+      shell: pwsh
+      run: |
+        # csproj 对载荷用了 Exists 条件（本地没编也能编主控），
+        # 所以必须在 CI 里单独确认它确实进了输出 —— 否则安装版点开关才报「找不到载荷」。
+        $targets = @(Join-Path $env:GITHUB_WORKSPACE 'ci-build\uu_session_fix.dll')
+        if ('true' -eq 'true') {
+          $targets += Join-Path $env:GITHUB_WORKSPACE 'ci-publish\uu_session_fix.dll'
+        }
+        foreach ($f in $targets) {
+          if (-not (Test-Path $f)) { throw "缺少 UU 修复载荷：$f" }
+        }
+        Get-ChildItem $targets | Select-Object FullName, Length
+    - name: 打包主控和会话代理
+      id: pack
+      shell: pwsh
+      env:
+        PYTHONIOENCODING: utf-8
+        PYTHONUTF8: '1'
+      run: |
+        $name = "Yomori-winui3-${{ steps.ver.outputs.version }}-x64"
+        $argv = @(
+          'winui3/tools/package_release.py',
+          '--build-dir', 'ci-build',
+          '--assets', 'assets',
+          # Rust 代理是默认实现，必需（package_release.py 把 --agent-rust-dir 定为 required）
+          '--agent-rust-dir', 'winui3/agent-rs/target/release',
+          '--out', 'dist',
+          '--name', $name,
+          # 第三方组件（FreeRDP / WinPR / OpenSSL 等）的许可证原文从 CI 自己的
+          # vcpkg 安装目录抓，生成 THIRD-PARTY-NOTICES.txt 打进包 —— Apache-2.0 §4
+          # 要求分发时随附许可证副本。不传这个参数它会去啃本机路径然后失败。
+          '--vcpkg-inst', '.vcpkg/installed/x64-windows',
+          '--version', '${{ steps.ver.outputs.version }}'
+        )
+        if ('true' -eq 'true') { $argv += @('--publish-dir', 'ci-publish') }
+        python @argv
+        if ($LASTEXITCODE -ne 0) { throw "发布包自检失败（exit $LASTEXITCODE）" }
+        "zip_name=$name.zip" >> $env:GITHUB_OUTPUT
+    - name: 装 Inno Setup（钉死版本）
+      shell: pwsh
+      env:
+        INNO_VERSION: 6.7.3
+      run: |
+        $ver = $env:INNO_VERSION
+        $tag = 'is-' + ($ver -replace '\.', '_')
+        $url = "https://github.com/jrsoftware/issrc/releases/download/$tag/innosetup-$ver.exe"
+        Write-Host "下载 $url"
+        Invoke-WebRequest -Uri $url -OutFile innosetup.exe -UseBasicParsing
+        Write-Host ("安装包大小 {0:N1} MB" -f ((Get-Item innosetup.exe).Length / 1MB))
+        $p = Start-Process -FilePath (Resolve-Path innosetup.exe).Path -Wait -PassThru `
+          -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLUSERS'
+        if ($p.ExitCode -ne 0) { throw "Inno Setup 安装失败（exit $($p.ExitCode)）" }
+
+        $dir = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6'
+        if (-not (Test-Path (Join-Path $dir 'ISCC.exe'))) { throw "装完了却找不到 ISCC.exe：$dir" }
+        Write-Host "Inno Setup 就位：$dir"
+    - name: 让安装包强制要求管理员（改编译器模板清单）
+      shell: pwsh
+      env:
+        PYTHONIOENCODING: utf-8
+        PYTHONUTF8: '1'
+      run: |
+        $srcDir = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6'
+        $work = Join-Path $env:GITHUB_WORKSPACE 'inno-patched'
+        Copy-Item $srcDir $work -Recurse -Force
+
+        $stubs = @('SetupLdr.e32', 'SetupLdr.e64') | ForEach-Object { Join-Path $work $_ }
+        python winui3/tools/patch_setup_manifest.py @stubs
+        if ($LASTEXITCODE -ne 0) { throw '编译器模板清单补丁失败（见上一行输出）' }
+        "inno_dir=$work" >> $env:GITHUB_OUTPUT
+      id: inno
+    - name: 确认安装版确实是自包含
+      shell: pwsh
+      run: |
+        $cfg = 'dist/app/Yomori.runtimeconfig.json'
+        if (-not (Test-Path $cfg)) { throw "缺少 $cfg —— 打包自检怎么放过的？" }
+        $j = Get-Content $cfg -Raw | ConvertFrom-Json
+        if (-not $j.runtimeOptions.includedFrameworks) {
+          throw "dist/app 是框架依赖版（runtimeconfig 没有 includedFrameworks），不能当自包含安装版发出去"
+        }
+        $names = @($j.runtimeOptions.includedFrameworks | ForEach-Object { "$($_.name) $($_.version)" })
+        Write-Host ('自包含确认 OK，内置运行时：' + ($names -join ', '))
+    - name: 编译安装程序
+      id: setup
+      shell: pwsh
+      env:
+        PYTHONIOENCODING: utf-8
+        PYTHONUTF8: '1'
+      run: |
+        $iscc = Join-Path '${{ steps.inno.outputs.inno_dir }}' 'ISCC.exe'
+        if (-not (Test-Path $iscc)) { throw "找不到 ISCC.exe（Inno Setup 没装上？）：$iscc" }
+
+        # 由安装脚本选择升级目录，并单独处理改名前的默认目录。
+        $issLines = Get-Content 'winui3/tools/installer.iss'
+        if ($issLines -notcontains 'DefaultDirName={code:GetDefaultInstallDir}') {
+          throw 'installer.iss 的 DefaultDirName 没有接入升级目录解析'
+        }
+        if ($issLines -notcontains 'UsePreviousAppDir=no') {
+          throw 'installer.iss 缺 UsePreviousAppDir=no，Inno 会覆盖脚本选择的目录'
+        }
+
+        # 安装时自动部署会话代理的唯一落地点就是这个脚本里的 Exec。只在 C# 里加了
+        # --deploy-agent 分支、忘了改 iss，功能等于不存在 —— 而且两边都不会报错，
+        # 要等用户装完发现「代理未部署」才知道。宁可在编译前判红。
+        if (-not ($issLines -match '--deploy-agent')) {
+          throw 'installer.iss 里找不到 --deploy-agent：装完不会自动部署会话代理'
+        }
+        if (-not ($issLines -match 'ewWaitUntilTerminated')) {
+          throw 'installer.iss 的部署调用没有等待结束 —— 会与后面的启动/卸载抢文件'
+        }
+        Write-Host '✅ 安装时自动部署会话代理：已接线'
+
+        if (-not (Test-Path (Join-Path $env:GITHUB_WORKSPACE 'dist/app/agent-rust/Yomori.Agent.exe'))) {
+          throw '安装包缺少 Rust 会话代理载荷'
+        }
+        # UU 修复载荷必须走 dontcopy：只要它回到安装列表，占用检查就会把
+        # GameViewerService 列出来，用户又被逼着停服务（= 断远控）。
+        if (-not ($issLines -match 'Excludes:\s*"[^"]*uu_session_fix\.dll')) {
+          throw 'installer.iss 的主通配没有排除 uu_session_fix.dll：占用提示会回来'
+        }
+        if (-not ($issLines -match 'Flags:\s*dontcopy')) {
+          throw 'installer.iss 里找不到 dontcopy：UU 修复载荷落盘链路没接上'
+        }
+        Write-Host '✅ Rust 会话代理和 UU 修复载荷已接线'
+
+        # ⚠️ 不要再改成「构建时下载」：以前从 issrc 的 Unofficial 目录拉，上游 2026-06-23
+        #    把这个翻译提升为正式翻译并挪到了 Files\Languages\ 下，旧地址从此 404；
+        #    而失败只打一条 warning，于是之后每一个安装包都是英文向导，长期没人发现。
+        #    现在缺文件就判红 —— 界面语言不该取决于一次 HTTP 请求。
+        $lang = Join-Path $env:GITHUB_WORKSPACE 'winui3\tools\lang\ChineseSimplified.isl'
+        if (-not (Test-Path $lang)) { throw "缺少中文语言文件：$lang" }
+        if ((Get-Item $lang).Length -lt 5000) { throw "中文语言文件内容不完整：$lang" }
+        Write-Host "✅ 中文语言文件：$lang"
+
+        # ⚠️ 一律传绝对路径：ISCC 会把相对路径按「脚本所在目录」解析
+        # ⚠️ 别用 $args —— 那是 PowerShell 的自动变量，赋值会报错
+        $isccArgs = @(
+          'winui3/tools/installer.iss',
+          "/DMyAppVersion=${{ steps.ver.outputs.version }}",
+          "/DSrcDir=$(Join-Path $env:GITHUB_WORKSPACE 'dist\app')",
+          "/DOutDir=$(Join-Path $env:GITHUB_WORKSPACE 'dist')",
+          "/DIconFile=$(Join-Path $env:GITHUB_WORKSPACE 'assets\icon.ico')",
+          "/DLangFile=$lang"
+        )
+        & $iscc @isccArgs
+        if ($LASTEXITCODE -ne 0) { throw "ISCC 编译失败（exit $LASTEXITCODE）" }
+
+        "setup_name=Yomori-${{ steps.ver.outputs.version }}-setup.exe" >> $env:GITHUB_OUTPUT
+    - name: 校验安装包真的要求管理员权限
+      shell: pwsh
+      env:
+        PYTHONIOENCODING: utf-8
+        PYTHONUTF8: '1'
+      run: |
+        $setup = Join-Path $env:GITHUB_WORKSPACE 'dist/Yomori-${{ steps.ver.outputs.version }}-setup.exe'
+        if (-not (Test-Path $setup)) { throw "找不到安装包：$setup" }
+
+        # 被 mt.exe / UpdateResource 毁掉的残骸只有 ~950KB（引导器本身），
+        # 正常安装包会把整个程序目录压进去，差着两个数量级 —— 顺手挡一道。
+        $mb = (Get-Item $setup).Length / 1MB
+        Write-Host ("安装包大小 {0:N1} MB" -f $mb)
+        if ($mb -lt 2) { throw "安装包只有 $mb MB，像是丢了尾部安装数据（引导器残骸）" }
+
+        python winui3/tools/patch_setup_manifest.py $setup --expect-admin
+        if ($LASTEXITCODE -ne 0) { throw '安装包清单不是 requireAdministrator —— 模板补丁没生效' }
+        Write-Host '✅ 安装包清单：requireAdministrator'
+    - name: 验证自选目录覆盖升级、保留用户数据且安装包不随附 GPU 日志模型
+      shell: pwsh
+      timeout-minutes: 10
+      run: |
+        $setup = Join-Path $env:GITHUB_WORKSPACE 'dist/${{ steps.setup.outputs.setup_name }}'
+        $app = Join-Path $env:RUNNER_TEMP 'Yomori 自选安装目录'
+        $model = Join-Path $app 'assets/task-log-model'
+        $exe = Join-Path $app 'Yomori.exe'
+        $defaultExe = Join-Path $env:ProgramFiles 'Yomori/Yomori.exe'
+        $registry = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{D7A2C45E-9F3B-4A61-8C2D-1E5B7F0A93C6}_is1'
+
+        function Install-AndVerify([string]$case, [string]$explicitDir, [int]$expectedExitCode = 0) {
+          $log = Join-Path $env:RUNNER_TEMP "yomori-install-$case.log"
+          $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS', '/NOCLOSEAPPLICATIONS',
+                         "/LOG=`"$log`"")
+          if ($explicitDir) { $arguments += "/DIR=`"$explicitDir`"" }
+          $result = Start-Process -FilePath $setup -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+          if ($result.ExitCode -ne $expectedExitCode) {
+            Get-Content -LiteralPath $log -Tail 25 -ErrorAction SilentlyContinue
+            throw "安装验证 $case 退出码 $($result.ExitCode)，预期 $expectedExitCode"
+          }
+          if ($expectedExitCode -ne 0) {
+            if (-not (Select-String -LiteralPath $log -SimpleMatch 'install.directory blocked target=' -Quiet)) {
+              throw "安装验证 $case 缺少目录拦截日志"
+            }
+            return
+          }
+
+          if (-not (Select-String -LiteralPath $log -SimpleMatch "install.directory final=`"$app`"" -Quiet)) {
+            throw "安装验证 $case 未选中自选目录 $app"
+          }
+          $registration = Get-ItemProperty -LiteralPath $registry
+          if ($registration.'Inno Setup: App Path'.TrimEnd('\') -ne $app -or
+              $registration.InstallLocation.TrimEnd('\') -ne $app) {
+            throw "安装验证 $case 的卸载项未登记自选目录 $app"
+          }
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "安装验证 $case 找不到 $exe" }
+          python -B $env:RDP_TOOL verify-stage --bundle $env:RDP_ZIP --sha256 $env:RDP_SHA --layout app --out $app
+          if ($LASTEXITCODE -ne 0) { throw "安装后的共享 RDP DLL 未通过校验" }
+          if (Test-Path -LiteralPath $model) { throw "安装验证 $case 发现随包模型目录" }
+        }
+
+        if (Test-Path -LiteralPath $defaultExe) { throw '安装验证需要干净的默认目录' }
+        Install-AndVerify 'fresh' $app
+        $fixtures = @{
+          'config.json' = '{"use_task_log_model":true}'
+          'logs/upgrade-fixture.log' = '覆盖安装保留日志'
+          'runtime_stats/upgrade-fixture.json' = '{"sentinel":true}'
+        }
+        $before = @{}
+        $before[$exe] = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+        foreach ($fixture in $fixtures.GetEnumerator()) {
+          $path = Join-Path $app $fixture.Key
+          $null = New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force
+          Set-Content -LiteralPath $path -Value $fixture.Value
+          $before[$path] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        }
+
+        Install-AndVerify 'overwrite'
+
+        $missing = Join-Path $env:RUNNER_TEMP 'Yomori 未连接的安装目录'
+        $registration = Get-ItemProperty -LiteralPath $registry
+        try {
+          Set-ItemProperty -LiteralPath $registry -Name 'Inno Setup: App Path' -Value $missing
+          Set-ItemProperty -LiteralPath $registry -Name 'InstallLocation' -Value $missing
+          Install-AndVerify 'unavailable' -expectedExitCode 7
+        } finally {
+          Set-ItemProperty -LiteralPath $registry -Name 'Inno Setup: App Path' -Value $registration.'Inno Setup: App Path'
+          Set-ItemProperty -LiteralPath $registry -Name 'InstallLocation' -Value $registration.InstallLocation
+        }
+
+        foreach ($entry in $before.GetEnumerator()) {
+          if ((Get-FileHash -LiteralPath $entry.Key -Algorithm SHA256).Hash -ne $entry.Value) {
+            throw "覆盖安装修改了用户文件 $($entry.Key)"
+          }
+        }
+        if (Test-Path -LiteralPath $defaultExe) { throw '覆盖安装在默认目录产生了第二份程序' }
+    - name: Check all 13 RDP DLLs in the Yomori portable ZIP
+      shell: pwsh
+      run: |
+        python -B _package_ci/tools/verify-test-portable.py --runtime $env:RDP_ZIP --sha256 $env:RDP_SHA --package 'dist/${{ steps.pack.outputs.zip_name }}' --entry 'Yomori.exe'
+        if ($LASTEXITCODE -ne 0) { throw 'The portable package differs from the shared RDP runtime' }
+    - name: Seal only verified test packages for the requester
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $files = @('dist/${{ steps.pack.outputs.zip_name }}','dist/${{ steps.setup.outputs.setup_name }}')
+        $names = @('Yomori-rc2-test-win-x64-portable.zip','Yomori-rc2-test-win-x64-setup.exe')
+        $sealed = Join-Path $env:RUNNER_TEMP 'sealed-packages'
+        New-Item -ItemType Directory -Path $sealed | Out-Null
+        for ($i = 0; $i -lt 2; $i++) {
+          $source = (Resolve-Path -LiteralPath $files[$i]).Path
+          $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+          "PACKAGE: $($names[$i]) SHA256 $hash bytes $((Get-Item -LiteralPath $source).Length)" | Write-Host
+          $sum = Join-Path $env:RUNNER_TEMP "package-$i.sha256"
+          Set-Content -LiteralPath $sum -Value "$hash  $($names[$i])" -Encoding ascii
+          ./_package_ci/tools/Seal-Test-Package.ps1 -InputFile $source -ShaFile $sum -PublicKeyBase64 $env:RECOVERY_PUBLIC_KEY -Destination (Join-Path $sealed $names[$i])
+        }
+      env:
+        RECOVERY_PUBLIC_KEY: PFJTQUtleVZhbHVlPjxNb2R1bHVzPnhNSTVMb0xnbU8zOEliOEpzVEJqTUYrZElQTzB0ckZLNW8zVkk1WlZuMlE1djJRUGZrM0FFRHNBS3cvMTRIaXB0K2U4MFM0K3VxcU1DeEdGOVR6SDdta1haMXA5ZG40SDhyZjIxWXdyV2dsQStVZEppWDJLTjl2REkxVkgycUtJaGlvT3IxeXBEZkpRUituV2QzOVdsN3NaSnQ2ckpBcVFFeWxyZ0lHb2V2UDk3UFFEcEVZUFZHVnJaUk1PN0d5S01FUGNoaXZUYVhZcTY5UlNtVGpRcFdJTkorN1ZJUUphc3ZHQ1hXMFk5dUJJTG9lekpUbnVTVEVNT1FiTzh4bTVFY056c08vQ1g4RzhiRElyajU2dXU3cFVBMDdBYktNejdIbFhBLzNvVUNPUnIvUWxpZnNyd1BrSDVoV2lRMmpEcjBRRStXenRuZFVBMkRBQVVvaGVDZHFZNnBUUURSRW9paWRYZW1XdnYxQ2Q2cnRod3FDZ0ExYTljcU9wM01nYnpCZWg4N0hWYWlGU1paYVNJOGp5Rkg1S2RqaS9YSHVpWWxaRm52TmRNUjZtbnptcFhBWTgxRFNoSUI0SnR3VkZadjZFZ01ZMHI5VFZhY3p0MnZCdG5ZQUY2VW51SHNyb2hzZFBQc05OWmg3dWgxcDNqY25RSm8yR2JaOWErNzdyPC9Nb2R1bHVzPjxFeHBvbmVudD5BUUFCPC9FeHBvbmVudD48L1JTQUtleVZhbHVlPg==
+    - name: Upload encrypted packages only
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: sealed-Yomori-shared-rdp-rc2
+        path: ${{ runner.temp }}/sealed-packages/**
+        if-no-files-found: error
+        retention-days: 7
+        compression-level: 0
+  auto-mas:
+    name: AUTO-MAS x64 installer and portable
+    runs-on: windows-latest
+    timeout-minutes: 85
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: AITNR/AUTO-MAS
+        ref: 7f295226ea8e102cd4bcc924c432116aa7b9c0a0
+        fetch-depth: 1
+        persist-credentials: false
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: Yomori-core/rdp-runtime
+        ref: c0be353d4fd85c9eb0af880a74038f5ab278b9f0
+        fetch-depth: 1
+        persist-credentials: false
+        path: _runtime_upstream
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: Yomori-core/rdp-runtime
+        ref: ${{ github.sha }}
+        fetch-depth: 1
+        persist-credentials: false
+        path: _package_ci
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      with:
+        python-version: '3.12'
+    - name: Download and verify the published rc.2 ZIP
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $zip = Join-Path $env:RUNNER_TEMP 'rdp-runtime-0.1.0-rc.2-win-x64.zip'
+        Invoke-WebRequest -Uri 'https://github.com/Yomori-core/rdp-runtime/releases/download/v0.1.0-rc.2/rdp-runtime-0.1.0-rc.2-win-x64.zip' -OutFile $zip -MaximumRetryCount 3
+        if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $env:RDP_SHA) { throw 'Shared RDP Release ZIP hash differs' }
+        $tool = (Resolve-Path '_runtime_upstream/runtime.py').Path
+        "RDP_ZIP=$zip" >> $env:GITHUB_ENV
+        "RDP_TOOL=$tool" >> $env:GITHUB_ENV
+    - name: Build only the AUTO-MAS host against the verified shared import libraries
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if ((git rev-parse HEAD).Trim() -ne '7f295226ea8e102cd4bcc924c432116aa7b9c0a0') { throw 'Unexpected AUTO-MAS commit' }
+        $patch = (Resolve-Path '_runtime_upstream/patches/auto-mas-7f295226-opt-in.patch').Path
+        git -c core.whitespace=cr-at-eol apply --cached --3way $patch
+        if ($LASTEXITCODE -ne 0) { throw 'AUTO-MAS opt-in patch failed' }
+        git checkout-index -f -- native/local-rdp/CMakeLists.txt native/local-rdp/build.ps1
+        if ($LASTEXITCODE -ne 0) { throw 'AUTO-MAS opt-in checkout failed' }
+        $out = Join-Path $env:GITHUB_WORKSPACE 'frontend/build-native/local-rdp'
+        $work = Join-Path $env:RUNNER_TEMP 'mas-shared-rdp-work'
+        ./native/local-rdp/build.ps1 -OutputDirectory $out -WorkDirectory $work -RdpRuntimeBundle $env:RDP_ZIP -RdpRuntimeSha256 $env:RDP_SHA -RdpRuntimeTool $env:RDP_TOOL
+        if (-not $? -or -not (Test-Path -LiteralPath "$out/auto-mas-local-rdp.exe" -PathType Leaf)) { throw 'AUTO-MAS shared host build failed; no vendored fallback' }
+    - name: 构建并打包随包 RDP Wrapper
+      shell: pwsh
+      run: |
+        $wrapperBuild = Join-Path $env:RUNNER_TEMP 'rdp-wrapper-build'
+        $wrapperOutput = Join-Path $env:GITHUB_WORKSPACE 'frontend/build-native/rdp-wrapper'
+        if (Test-Path -LiteralPath $wrapperBuild) { Remove-Item -LiteralPath $wrapperBuild -Recurse -Force }
+        if (Test-Path -LiteralPath $wrapperOutput) { Remove-Item -LiteralPath $wrapperOutput -Recurse -Force }
+        cmake -S native/local-rdp/rdpwrap -B $wrapperBuild -A x64
+        if ($LASTEXITCODE -ne 0) { throw 'RDP Wrapper CMake 配置失败' }
+        cmake --build $wrapperBuild --config Release --parallel
+        if ($LASTEXITCODE -ne 0) { throw 'RDP Wrapper 构建失败' }
+        $dll = Get-ChildItem -LiteralPath $wrapperBuild -Filter rdpwrap.dll -Recurse | Select-Object -First 1
+        if (-not $dll) { throw '未找到构建出的 rdpwrap.dll' }
+        python native/local-rdp/package-rdp-wrapper.py $dll.FullName native/local-rdp/rdpwrap $wrapperOutput '7f295226ea8e102cd4bcc924c432116aa7b9c0a0' $env:GITHUB_RUN_ID
+        if ($LASTEXITCODE -ne 0) { throw 'RDP Wrapper 打包校验失败' }
+    - name: 设置 Node.js 环境
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      with:
+        node-version: 22.18.0
+    - name: 设置 Yarn 并定位缓存目录
+      id: yarn-cache
+      working-directory: frontend
+      shell: pwsh
+      run: |
+        corepack enable
+        corepack prepare yarn@4.18.1 --activate
+        $cacheDir = (yarn config get cacheFolder).Trim()
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "dir=$cacheDir"
+    - name: 缓存 Yarn 依赖包
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ steps.yarn-cache.outputs.dir }}
+        key: ${{ runner.os }}-yarn4-${{ hashFiles('frontend/yarn.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-yarn4-
+    - name: 构建应用程序
+      working-directory: frontend
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      shell: pwsh
+      run: |
+        $env:CSC_IDENTITY_AUTO_DISCOVERY = 'false'
+        yarn install
+        # CI 只验收未签名 win-unpacked；生产安装器仍由发布工作流构建。
+        # 将前端与主进程编译各执行一次，只重试最后的 Electron 解压版打包。
+        # --dir 不创建 NSIS 安装器，避免为未使用的 NSIS 工具下载再触发 504。
+        yarn vp build
+        if ($LASTEXITCODE -ne 0) { throw '前端打包失败' }
+        yarn build:main
+        if ($LASTEXITCODE -ne 0) { throw 'Electron 主进程编译失败' }
+        # 官方 Electron 下载遇到暂时性故障时，从受校验的备用镜像获取同版归档。
+        # electronDist 只在 CI 解压包使用，正式发行构建不更改下载源。
+        $maxAttempts = 3
+        $verifiedElectronDist = $null
+        $PSNativeCommandUseErrorActionPreference = $false
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+          $logPath = Join-Path $env:RUNNER_TEMP "electron-build-attempt-$attempt.log"
+          $buildArgs = @('electron-builder', '--dir', '--publish', 'never')
+          if ($verifiedElectronDist) {
+            $buildArgs += "-c.electronDist=$verifiedElectronDist"
+          }
+          Write-Host "Electron 构建尝试 $attempt/$maxAttempts"
+          yarn @buildArgs *>&1 | Tee-Object -FilePath $logPath
+          $exitCode = $LASTEXITCODE
+          if ($exitCode -eq 0) {
+            break
+          }
+
+          $electronDownloadFailed = Select-String -LiteralPath $logPath -Pattern 'cannot resolve https://github\.com/electron/electron/releases/download/[^/]+/electron-v[^/]+-win32-x64\.zip: status code (?:429|5\d\d)' -Quiet
+          $codeSignDownloadFailed = Select-String -LiteralPath $logPath -Pattern 'cannot resolve https://github\.com/electron-userland/electron-builder-binaries/releases/download/winCodeSign-[^/]+/winCodeSign-[^/]+\.7z: status code (?:429|5\d\d)' -Quiet
+          if ((-not $electronDownloadFailed -and -not $codeSignDownloadFailed) -or $attempt -eq $maxAttempts) {
+            throw "Electron 构建失败（exit=$exitCode，尝试 $attempt/$maxAttempts）"
+          }
+
+          if ($electronDownloadFailed -and -not $verifiedElectronDist) {
+            $verifiedElectronDist = Join-Path $env:RUNNER_TEMP 'verified-electron'
+            & (Join-Path $env:GITHUB_WORKSPACE '.github/scripts/prepare-ci-electron.ps1') -PackageJson (Join-Path (Get-Location).Path 'package.json') -OutputDirectory $verifiedElectronDist
+          }
+          $delaySeconds = 20 * $attempt
+          Write-Warning "Electron GitHub 依赖下载暂时失败，$delaySeconds 秒后重试"
+          Start-Sleep -Seconds $delaySeconds
+        }
+        if (-not (Test-Path -LiteralPath 'dist/win-unpacked/AUTO-MAS.exe' -PathType Leaf)) {
+          throw 'Electron 构建未生成 AUTO-MAS.exe'
+        }
+        $nativeDestination = 'dist/win-unpacked/resources/local-rdp'
+        Copy-Item -LiteralPath 'build-native/local-rdp' -Destination $nativeDestination -Recurse -ErrorAction Stop
+        if (-not (Test-Path -LiteralPath (Join-Path $nativeDestination 'auto-mas-local-rdp.exe') -PathType Leaf)) {
+          throw 'Windows 验证包缺少本地多用户 RDP 预览宿主'
+        }
+        $wrapperDestination = 'dist/win-unpacked/resources/rdp-wrapper'
+        Copy-Item -LiteralPath 'build-native/rdp-wrapper' -Destination $wrapperDestination -Recurse -ErrorAction Stop
+        foreach ($name in @('rdpwrap.dll', 'rdpwrap.ini', 'LICENSE.txt', 'manifest.json')) {
+          if (-not (Test-Path -LiteralPath (Join-Path $wrapperDestination $name) -PathType Leaf)) {
+            throw "Windows 验证包缺少随包 RDP Wrapper：$name"
+          }
+        }
+    - name: 固定本次构建的源码提交
+      shell: pwsh
+      run: |
+        $sourceSha = (git rev-parse HEAD).Trim()
+        Add-Content -LiteralPath $env:GITHUB_ENV -Value "SOURCE_SHA=$sourceSha"
+    - name: 生成产物名称
+      id: metadata
+      shell: pwsh
+      run: |
+        $version = (Get-Content -LiteralPath 'res/version.json' -Raw | ConvertFrom-Json).version
+        if ($version -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$') {
+          throw "res/version.json 中的版本号无效：$version"
+        }
+
+        if ($env:ALPHA_BUILD -eq 'true') {
+          if ($env:GITHUB_REF_NAME -ne 'dev') {
+            throw '跟随 dev 的 alpha 包须从 dev 分支构建'
+          }
+          $version = ($version -replace '-.*$', '') + "-alpha.$env:GITHUB_RUN_NUMBER"
+          # 仅修改构建工作区的前端版本，后端继续使用 dev 中的版本与锁文件。
+          $env:ALPHA_VERSION = $version
+          node -e "const fs=require('node:fs'); for(const file of ['frontend/package.json','res/version.json']) { const data=JSON.parse(fs.readFileSync(file,'utf8')); data.version=process.env.ALPHA_VERSION; fs.writeFileSync(file,JSON.stringify(data,null,2)+'\n'); }"
+          if ($LASTEXITCODE -ne 0) { throw '注入 alpha 前端版本失败' }
+        }
+
+        $shortSha = $env:SOURCE_SHA.Substring(0, 7)
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version_tag=$version"
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "short_sha=$shortSha"
+        Write-Host "版本 $version，提交 $shortSha；本产物包含本次提交的前端、Electron 与后端源码"
+        if ($env:ALPHA_BUILD -eq 'true') {
+          Write-Host 'alpha 包随附 Runtime，启动时从 dev 准备后端源码'
+        } else {
+          Write-Host '本验证包不含 Runtime'
+        }
+    - name: 预置本次提交的后端仓库
+      env:
+        APP_VERSION: ${{ steps.metadata.outputs.version_tag }}
+      shell: pwsh
+      run: |
+        if ($env:APP_VERSION -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$') {
+          throw "应用版本号无效：$env:APP_VERSION"
+        }
+        if ($env:SOURCE_SHA -notmatch '^[0-9a-f]{40}$') {
+          throw "提交 SHA 无效：$env:SOURCE_SHA"
+        }
+
+        $branch = "release/$env:APP_VERSION"
+        $backendRepo = Join-Path $env:RUNNER_TEMP 'auto-mas-pr-backend'
+        $sourceBranch = 'auto-mas-ci-seed'
+        $sourceUri = 'file:///' + ($env:GITHUB_WORKSPACE -replace '\\', '/')
+        if (Test-Path -LiteralPath $backendRepo) {
+          Remove-Item -LiteralPath $backendRepo -Recurse -Force
+        }
+
+        git -C $env:GITHUB_WORKSPACE branch --force $sourceBranch $env:SOURCE_SHA
+        if ($LASTEXITCODE -ne 0) {
+          throw "创建 CI 源引用失败"
+        }
+        git init -q -b $branch $backendRepo
+        git -C $backendRepo remote add origin 'https://github.com/AUTO-MAS-Project/AUTO-MAS.git'
+        git -C $backendRepo fetch --depth=1 --no-tags $sourceUri $sourceBranch
+        if ($LASTEXITCODE -ne 0) {
+          throw "从 CI 源仓库抓取提交失败"
+        }
+        git -C $backendRepo checkout -q -B $branch FETCH_HEAD
+        if ($LASTEXITCODE -ne 0) {
+          throw "预置后端仓库失败"
+        }
+
+        $seededSha = git -C $backendRepo rev-parse HEAD
+        if ($seededSha -ne $env:SOURCE_SHA) {
+          throw "预置后端仓库提交不一致：期望 $env:SOURCE_SHA，实际 $seededSha"
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $backendRepo '.git/shallow') -PathType Leaf)) {
+          throw '预置后端仓库不是 Runtime 要求的浅仓库'
+        }
+
+        $target = 'frontend\dist\win-unpacked\repo'
+        if (Test-Path -LiteralPath $target) {
+          throw "构建产物中已存在后端目录：$target"
+        }
+        Move-Item -LiteralPath $backendRepo -Destination $target
+        Write-Host "已预置后端源码：$branch@$($env:SOURCE_SHA.Substring(0, 7))"
+    - name: Include the matching original AUTO-MAS bootstrap Runtime
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $version = (Get-Content -LiteralPath 'res/runtime-version.txt' -Raw).Trim()
+        if ($version -cne 'v0.1.31') { throw 'Unpinned AUTO-MAS bootstrap Runtime version' }
+        $name = "auto-mas-runtime-$version.exe"
+        $file = Join-Path $env:RUNNER_TEMP $name
+        Invoke-WebRequest -Uri "https://github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/releases/download/$version/$name" -OutFile $file -MaximumRetryCount 3
+        if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ine '2dccda9c6852e6b8443c3faead6de881a133d729d0478ee81ef1b59674fc6dfe') { throw 'AUTO-MAS bootstrap Runtime hash differs' }
+        $events = @(& $file --output ndjson --protocol 1 version)
+        if ($LASTEXITCODE -ne 0) { throw 'AUTO-MAS bootstrap Runtime does not start' }
+        $result = $events | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object type -eq 'result'
+        if (-not $result.success -or $result.details.runtimeVersion -cne $version) { throw 'AUTO-MAS bootstrap Runtime reported the wrong version' }
+        Copy-Item -LiteralPath $file -Destination 'frontend/dist/win-unpacked/resources/auto-mas-runtime.exe'
+    - name: 生成便携包
+      env:
+        PORTABLE_NAME: AUTO-MAS-${{ steps.metadata.outputs.version_tag }}-${{ steps.metadata.outputs.short_sha }}-x64.zip
+      shell: pwsh
+      run: |
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::CreateFromDirectory(
+          (Resolve-Path 'frontend/dist/win-unpacked').Path,
+          $env:PORTABLE_NAME,
+          [System.IO.Compression.CompressionLevel]::Optimal,
+          $false
+        )
+    - name: 构建未签名安装程序
+      uses: ./.github/actions/build-windows-installer
+      with:
+        version-tag: ${{ steps.metadata.outputs.version_tag }}
+        source-dir: frontend/dist/win-unpacked
+        output-path: AUTO-MAS-Setup.exe
+        install-mode: full
+        zstd-level: '9'
+    - name: 验证安装程序静默安装、覆盖更新与卸载
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $smokeDir = Join-Path $env:RUNNER_TEMP 'mas-installer-smoke'
+        if (Test-Path -LiteralPath $smokeDir) { Remove-Item -LiteralPath $smokeDir -Recurse -Force }
+
+        # 1. 使用同一份未签名载荷另打低版测试包，真正执行低版到本次目标的覆盖。
+        $oldSetup = Join-Path $env:RUNNER_TEMP 'mas-smoke-previous.exe'
+        & installer/target/release/mas-pack.exe `
+          --stub installer/target/release/auto-mas-setup.exe `
+          --source frontend/dist/win-unpacked --output $oldSetup `
+          --version v0.0.1 --mode full --zstd-level 1
+        if ($LASTEXITCODE -ne 0) { throw '旧版测试包生成失败' }
+        $p1 = Start-Process -FilePath $oldSetup `
+          -ArgumentList @('/SP-', '/VERYSILENT', '/NOCANCEL', ('/DIR="' + $smokeDir + '"')) `
+          -Wait -PassThru
+        if ($p1.ExitCode -ne 0) { throw "首次静默安装失败（exit=$($p1.ExitCode)）" }
+        if (-not (Test-Path -LiteralPath (Join-Path $smokeDir 'AUTO-MAS.exe') -PathType Leaf)) {
+          throw '安装后缺少 AUTO-MAS.exe'
+        }
+
+        python -B $env:RDP_TOOL verify-stage --bundle $env:RDP_ZIP --sha256 $env:RDP_SHA --layout app --out (Join-Path $smokeDir 'resources/local-rdp')
+        if ($LASTEXITCODE -ne 0) { throw 'AUTO-MAS installed shared RDP differs' }
+
+        # 2. 模拟旧版用户数据与旧 Inno 残留，验证覆盖更新保留用户数据并清理旧 Inno 卸载器
+        New-Item -ItemType Directory -Force -Path (Join-Path $smokeDir 'config') | Out-Null
+        New-Item -ItemType Directory -Force -Path (Join-Path $smokeDir 'data') | Out-Null
+        Set-Content -LiteralPath (Join-Path $smokeDir 'config/sentinel.yaml') -Value 'keep: true' -Encoding utf8
+        Set-Content -LiteralPath (Join-Path $smokeDir 'data/user.txt') -Value 'preserve-me' -Encoding utf8
+        Set-Content -LiteralPath (Join-Path $smokeDir 'unins000.exe') -Value 'legacy-inno' -Encoding ascii
+        Set-Content -LiteralPath (Join-Path $smokeDir 'unins000.dat') -Value 'legacy-inno' -Encoding ascii
+
+        # The published x64 Inno installer used the machine-wide 64-bit registry view.
+        $legacySubkey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{D116A92A-E174-4699-B777-61C5FD837B19}_is1'
+        $legacyEntry = "HKLM:\$legacySubkey"
+        if (Test-Path -LiteralPath $legacyEntry) { throw '测试机已有旧版 AUTO-MAS 全局卸载项' }
+        New-Item -Path $legacyEntry -Force | Out-Null
+        New-ItemProperty -LiteralPath $legacyEntry -Name InstallLocation -Value ($smokeDir + '\.\') | Out-Null
+        New-ItemProperty -LiteralPath $legacyEntry -Name UninstallString -Value (Join-Path $smokeDir 'unins000.exe') | Out-Null
+
+        $p2 = Start-Process -FilePath (Resolve-Path 'AUTO-MAS-Setup.exe').Path `
+          -ArgumentList @('/SP-', '/VERYSILENT', '/NOCANCEL', '/FORCECLOSEAPPLICATIONS', '/LANG=Chinese', ('/DIR="' + $smokeDir + '"')) `
+          -Wait -PassThru
+        if ($p2.ExitCode -ne 0) { throw "覆盖更新失败（exit=$($p2.ExitCode)）" }
+        if ((Get-Content -LiteralPath (Join-Path $smokeDir 'config/sentinel.yaml') -Raw).Trim() -ne 'keep: true') {
+          throw '覆盖更新破坏了 config/sentinel.yaml'
+        }
+        if ((Get-Content -LiteralPath (Join-Path $smokeDir 'data/user.txt') -Raw).Trim() -ne 'preserve-me') {
+          throw '覆盖更新破坏了 data/user.txt'
+        }
+        if (Test-Path -LiteralPath (Join-Path $smokeDir 'unins000.exe')) {
+          throw '覆盖更新未清理旧版 Inno unins000.exe'
+        }
+
+        # 同版和旧版升级均须拒绝，不应留下中断标记。模拟覆盖中断后允许目标同版修复。
+        $currentSetup = (Resolve-Path 'AUTO-MAS-Setup.exe').Path
+        $flags = @('/SP-', '/VERYSILENT', '/NOCANCEL', ('/DIR="' + $smokeDir + '"'))
+        $marker = Join-Path $smokeDir '.auto-mas-installing'
+        foreach ($package in @($currentSetup, $oldSetup)) {
+          $attempt = Start-Process -FilePath $package -ArgumentList $flags -Wait -PassThru
+          if ($attempt.ExitCode -ne 1 -or (Test-Path -LiteralPath $marker)) { throw '同版或降级安装未安全拒绝' }
+        }
+        $installed = Get-Content -LiteralPath (Join-Path $smokeDir '.auto-mas-version') -First 1
+        if ($installed -ne '${{ steps.metadata.outputs.version_tag }}') { throw '覆盖后实际版本不匹配' }
+        Set-Content -LiteralPath $marker -Value $installed -Encoding utf8NoBOM
+        $repair = Start-Process -FilePath $currentSetup -ArgumentList $flags -Wait -PassThru
+        if ($repair.ExitCode -ne 0 -or (Test-Path -LiteralPath $marker)) { throw '中断安装未成功修复' }
+
+        # 3. Run the exact Apps & Features command, not the setup EXE's CLI shortcut.
+        $subkey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\AUTO-MAS'
+        $entry = "HKLM:\$subkey"
+        if ((Get-ItemProperty -LiteralPath $entry).InstallLocation -ne $smokeDir) {
+          throw '覆盖更新未保留该目录的全局卸载项'
+        }
+        if (Test-Path -LiteralPath $legacyEntry) { throw '旧版全局卸载项仍存在' }
+        if (Test-Path -LiteralPath "HKCU:\$subkey") { throw '覆盖更新留下了多余的当前用户卸载项' }
+        $values = Get-ItemProperty -LiteralPath $entry
+
+        function Invoke-RegisteredUninstall([string]$command) {
+          if ($command -notmatch '^"([^"]+)" (.+)$') { throw '系统卸载命令格式无效' }
+          $info = [Diagnostics.ProcessStartInfo]::new($Matches[1], $Matches[2])
+          $info.UseShellExecute = $false
+          $process = [Diagnostics.Process]::Start($info)
+          try {
+            if (-not $process.WaitForExit(60000)) { throw '等待注册的卸载器超时' }
+            return $process.ExitCode
+          } finally { $process.Dispose() }
+        }
+
+        # Deletion failure must propagate through the launcher and keep the entry for retry.
+        $locked = [IO.File]::Open((Join-Path $smokeDir 'locked.txt'), 'Create', 'ReadWrite', 'None')
+        try {
+          if ((Invoke-RegisteredUninstall $values.QuietUninstallString) -eq 0) {
+            throw '卸载删除失败却返回成功'
+          }
+          if (-not (Test-Path -LiteralPath $entry)) { throw '卸载失败时提前删除了系统入口' }
+        } finally { $locked.Dispose() }
+
+        if ((Invoke-RegisteredUninstall $values.UninstallString) -ne 0) { throw '系统卸载入口执行失败' }
+        if (Test-Path -LiteralPath $smokeDir) { throw '卸载后安装目录未清理干净' }
+        if (Test-Path -LiteralPath $entry) { throw '卸载后系统卸载项仍存在' }
+        Write-Host '安装程序端到端冒烟验证通过（首次安装 + 覆盖更新保留用户数据 + 注册卸载入口失败重试）'
+    - name: 收集构建产物
+      env:
+        PORTABLE_NAME: AUTO-MAS-${{ steps.metadata.outputs.version_tag }}-${{ steps.metadata.outputs.short_sha }}-x64.zip
+        SETUP_NAME: AUTO-MAS-Setup-${{ steps.metadata.outputs.version_tag }}-${{ steps.metadata.outputs.short_sha }}-x64.exe
+      shell: pwsh
+      run: |
+        $artifactDir = Join-Path $env:GITHUB_WORKSPACE 'dist/ci-artifacts'
+        New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
+        Move-Item -LiteralPath $env:PORTABLE_NAME -Destination $artifactDir
+        Move-Item -LiteralPath 'AUTO-MAS-Setup.exe' -Destination (Join-Path $artifactDir $env:SETUP_NAME)
+    - name: Check all 13 RDP DLLs in the AUTO-MAS portable ZIP
+      shell: pwsh
+      run: |
+        python -B _package_ci/tools/verify-test-portable.py --runtime $env:RDP_ZIP --sha256 $env:RDP_SHA --package 'dist/ci-artifacts/AUTO-MAS-${{ steps.metadata.outputs.version_tag }}-${{ steps.metadata.outputs.short_sha }}-x64.zip' --entry 'AUTO-MAS.exe'
+        if ($LASTEXITCODE -ne 0) { throw 'The portable package differs from the shared RDP runtime' }
+    - name: Seal only verified test packages for the requester
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $files = @('dist/ci-artifacts/AUTO-MAS-${{ steps.metadata.outputs.version_tag }}-${{ steps.metadata.outputs.short_sha }}-x64.zip','dist/ci-artifacts/AUTO-MAS-Setup-${{ steps.metadata.outputs.version_tag }}-${{ steps.metadata.outputs.short_sha }}-x64.exe')
+        $names = @('AUTO-MAS-rc2-test-win-x64-portable.zip','AUTO-MAS-rc2-test-win-x64-setup.exe')
+        $sealed = Join-Path $env:RUNNER_TEMP 'sealed-packages'
+        New-Item -ItemType Directory -Path $sealed | Out-Null
+        for ($i = 0; $i -lt 2; $i++) {
+          $source = (Resolve-Path -LiteralPath $files[$i]).Path
+          $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+          "PACKAGE: $($names[$i]) SHA256 $hash bytes $((Get-Item -LiteralPath $source).Length)" | Write-Host
+          $sum = Join-Path $env:RUNNER_TEMP "package-$i.sha256"
+          Set-Content -LiteralPath $sum -Value "$hash  $($names[$i])" -Encoding ascii
+          ./_package_ci/tools/Seal-Test-Package.ps1 -InputFile $source -ShaFile $sum -PublicKeyBase64 $env:RECOVERY_PUBLIC_KEY -Destination (Join-Path $sealed $names[$i])
+        }
+      env:
+        RECOVERY_PUBLIC_KEY: PFJTQUtleVZhbHVlPjxNb2R1bHVzPnhNSTVMb0xnbU8zOEliOEpzVEJqTUYrZElQTzB0ckZLNW8zVkk1WlZuMlE1djJRUGZrM0FFRHNBS3cvMTRIaXB0K2U4MFM0K3VxcU1DeEdGOVR6SDdta1haMXA5ZG40SDhyZjIxWXdyV2dsQStVZEppWDJLTjl2REkxVkgycUtJaGlvT3IxeXBEZkpRUituV2QzOVdsN3NaSnQ2ckpBcVFFeWxyZ0lHb2V2UDk3UFFEcEVZUFZHVnJaUk1PN0d5S01FUGNoaXZUYVhZcTY5UlNtVGpRcFdJTkorN1ZJUUphc3ZHQ1hXMFk5dUJJTG9lekpUbnVTVEVNT1FiTzh4bTVFY056c08vQ1g4RzhiRElyajU2dXU3cFVBMDdBYktNejdIbFhBLzNvVUNPUnIvUWxpZnNyd1BrSDVoV2lRMmpEcjBRRStXenRuZFVBMkRBQVVvaGVDZHFZNnBUUURSRW9paWRYZW1XdnYxQ2Q2cnRod3FDZ0ExYTljcU9wM01nYnpCZWg4N0hWYWlGU1paYVNJOGp5Rkg1S2RqaS9YSHVpWWxaRm52TmRNUjZtbnptcFhBWTgxRFNoSUI0SnR3VkZadjZFZ01ZMHI5VFZhY3p0MnZCdG5ZQUY2VW51SHNyb2hzZFBQc05OWmg3dWgxcDNqY25RSm8yR2JaOWErNzdyPC9Nb2R1bHVzPjxFeHBvbmVudD5BUUFCPC9FeHBvbmVudD48L1JTQUtleVZhbHVlPg==
+    - name: Upload encrypted packages only
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: sealed-AUTO-MAS-shared-rdp-rc2
+        path: ${{ runner.temp }}/sealed-packages/**
+        if-no-files-found: error
+        retention-days: 7
+        compression-level: 0
