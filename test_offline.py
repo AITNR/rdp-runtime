@@ -130,6 +130,22 @@ class RuntimeOffline(unittest.TestCase):
         self.assertFalse(out.exists())
         self.assertFalse(list(self.root.glob(".rdp-stage-*")))
 
+    def test_duplicate_entry_casefold_rejected(self):
+        with zipfile.ZipFile(self.zip, "a") as edit:
+            edit.writestr("RUNTIME/Z.DLL", b"x")
+        with self.assertRaisesRegex(ValueError, "unexpected or duplicate ZIP entry"):
+            self.stage(sha=r.sha(self.zip.read_bytes()))
+
+    def test_stale_native_dependency_rejected(self):
+        target = self.root / "stale-runtime.zip"
+        key = "runtime/ycn_rdp.capabilities.json"
+        cap = r.jd(self.payload[key])
+        cap["ffmpeg_version"] = "0.0.0"
+        self.payload[key] = r.jb(cap)
+        r.compose_zip(self.payload, target)
+        with self.assertRaisesRegex(ValueError, "unexpected capabilities baseline"):
+            self.stage(bundle=target, sha=r.sha(target.read_bytes()))
+
     def test_stale_architecture_rejected(self):
         target = self.root / "arch.zip"
         image = bytearray(self.payload["runtime/ycn_rdp.dll"])

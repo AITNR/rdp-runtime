@@ -64,6 +64,31 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Independent SDK link/load failed' }
           python -B runtime.py verify-stage --bundle $archive --sha256 $sha --layout sdk --out $stage
           if ($LASTEXITCODE -ne 0) { throw 'SDK staged files changed' }
+      - name: Build and exercise the standalone session SDK
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'rdp-sdk-abi-check'
+          $build = Join-Path $env:RUNNER_TEMP 'rdp-session-build'
+          $prefix = Join-Path $env:RUNNER_TEMP 'rdp-session-install'
+          $consumer = Join-Path $env:RUNNER_TEMP 'rdp-session-consumer'
+          $external = Join-Path $env:RUNNER_TEMP 'rdp-session-consumer-build'
+          cmake -S . -B $build -A x64 "-DRDP_YCN_INCLUDE_DIR=$stage/sdk/include" "-DRDP_TEST_NATIVE_DIR=$stage/runtime"
+          if ($LASTEXITCODE -ne 0) { throw 'SDK configure failed' }
+          cmake --build $build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw 'SDK build failed' }
+          ctest --test-dir $build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw 'SDK contract tests failed' }
+          cmake --install $build --config Release --prefix $prefix
+          if ($LASTEXITCODE -ne 0) { throw 'SDK install failed' }
+          Copy-Item -LiteralPath 'examples/consumer' -Destination $consumer -Recurse
+          cmake -S $consumer -B $external -A x64 "-DCMAKE_PREFIX_PATH=$prefix" "-DRDP_NATIVE_DIR=$stage/runtime"
+          if ($LASTEXITCODE -ne 0) { throw 'Independent client configure failed' }
+          cmake --build $external --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw 'Independent client build failed' }
+          ctest --test-dir $external -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw 'Independent client test failed' }
+          Copy-Item -LiteralPath $prefix -Destination 'output/session-sdk' -Recurse
+          Copy-Item -LiteralPath 'abi-lock.json' -Destination 'output/session-sdk/abi-lock.json'
       - name: Verify both consumers against the same ZIP
         shell: pwsh
         run: |

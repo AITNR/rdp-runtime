@@ -1,5 +1,17 @@
 # Yomori / AUTO-MAS 共享 RDP 运行时试验包
 
+## 本地独立会话 SDK
+
+除原来的原生组件打包，现新增可独立使用的 **Windows x64 C ABI（实验 v1）**。应用只调用自己的 `rdp_runtime`，无需 Yomori GUI 或 AUTO-MAS 源码；Windows 适配层仍使用锁定来源的 `ycn_rdp.dll` 和同批次依赖。独立 CMake 消费者通过 `find_package(rdp_runtime 0.1 CONFIG REQUIRED)` 接入。
+
+- [SDK 接口与生命周期](docs/session-api.md)
+- [编译、接入和实测矩阵](docs/acceptance.md)
+- [独立 C 消费者](examples/consumer/main.c)
+- 打包格式已升级为 `0.1.0-rc.2`，桥 ABI 仍为 1；老 `rc.1` 包仍由旧版打包工具消费。
+- 不动 Windows 许可、系统并发策略或远程 Windows 用户。没有通过真实双用户验收前，不称为稳定版。
+
+以下保留初始共享原生打包基线（rc.1）与其历史证据。
+
 版本：0.1.0-rc.1（Windows x64，试验版）。这是一份由用户批准的隔离技术试验，未修改正式仓库、未安装或运行远程桌面服务、未上线。
 
 ## 本次拆哪一层
