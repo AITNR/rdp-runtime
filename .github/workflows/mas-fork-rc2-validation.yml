@@ -22,14 +22,14 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: AITNR/AUTO-MAS
-        ref: b703dde3168c533c38a6759865ab8f14dd1ea605
+        ref: c1451d6e25ca14a2c361c09997463affed9cb517
         fetch-depth: 1
         persist-credentials: false
     - name: 固定本次构建的源码提交
       shell: pwsh
       run: |
         $sourceSha = (git rev-parse HEAD).Trim()
-        if ($sourceSha -cne 'b703dde3168c533c38a6759865ab8f14dd1ea605') { throw 'The checkout differs from the pinned fork test commit.' }
+        if ($sourceSha -cne 'c1451d6e25ca14a2c361c09997463affed9cb517') { throw 'The checkout differs from the pinned fork test commit.' }
         Write-Host "Testing the fork commit $sourceSha on the organization validation runner."
         Add-Content -LiteralPath $env:GITHUB_ENV -Value "SOURCE_SHA=$sourceSha"
     - name: 生成产物名称
