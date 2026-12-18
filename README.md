@@ -42,3 +42,7 @@
     python -B test_offline.py --native NATIVE
 
 --windows-checkout-eol 仅用于审计旧 Windows 产物时在 Linux 临时复现补丁的换行。Windows 新生产流程直接核对其自己的源文件。数据文件 baseline-audit.json、patch-validation.txt、test-offline.txt 为本轮实际记录。
+
+## 实验分支：仅交付加密候选包
+
+本实验分支要求 Windows CI 的手动执行参数 recovery_public_key：用测试接收方的一次性 RSA-3072 公钥生成，不能填写私钥。Windows runner 上保留正常的两个消费 smoke，但公开 Actions 只上传加密盒和密文，不上传明文 ZIP、DLL 或可安装版本。解封需要对应接收方本机的 DPAPI 保护私钥；脚本 tools/Open-Candidate.ps1 会校验 GCM 认证标签和明文 SHA256。仅把解封且验证过的候选作为私有测试交付，不把它发成 Release。main 的旧模板不适用于公开仓的私有产物交付。

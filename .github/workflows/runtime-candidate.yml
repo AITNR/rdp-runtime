@@ -1,6 +1,11 @@
 name: Private RDP runtime candidate
 on:
   workflow_dispatch:
+    inputs:
+      recovery_public_key:
+        description: 'Base64 RSA public recovery key (not a credential)'
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
@@ -76,10 +81,18 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $mo 'auto-mas-local-rdp.exe') -PathType Leaf)) {
             throw 'AUTO-MAS did not produce its host'
           }
-      - name: Save CI-only artifact (no release publication)
+      - name: Encrypt the candidate for private handoff
+        shell: pwsh
+        env:
+          RDP_RECOVERY_PUBLIC_KEY: ${{ inputs.recovery_public_key }}
+        run: |
+          ./tools/Seal-Candidate.ps1 -InputFile output/rdp-runtime-0.1.0-rc.1-win-x64.zip -ShaFile output/rdp-runtime-0.1.0-rc.1-win-x64.zip.sha256 -PublicKeyBase64 $env:RDP_RECOVERY_PUBLIC_KEY -Destination sealed-output
+      - name: Upload ciphertext only (no release, no plaintext)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: rdp-runtime-0.1.0-rc.1-win-x64
-          path: output/
+          name: rdp-runtime-0.1.0-rc.1-win-x64-sealed
+          path: |
+            sealed-output/envelope.json
+            sealed-output/rdp-runtime.ciphertext
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 3
