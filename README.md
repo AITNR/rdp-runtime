@@ -56,3 +56,7 @@
 --windows-checkout-eol 仅用于审计旧 Windows 产物时在 Linux 临时复现补丁的换行。Windows 新生产流程直接核对其自己的源文件。数据文件 baseline-audit.json、patch-validation.txt、test-offline.txt 为本轮实际记录。
 
 预编译资产的发布边界、消费者校验和当前阻塞见 [Release 准备清单](docs/release-readiness.md)。
+
+## Windows 候选交付
+
+维护者可手动启动 Windows 工作流，用一次性 RSA-3072 公钥接收密封候选。生产、实际导入库链接、两个消费者及 WinUI 编译通过后才上传密文，不上传明文二进制、创建标签或自动发 Release。解封使用接收者本机 DPAPI 私钥及 `tools/Open-Candidate.ps1`，先核对包和源码材料。
