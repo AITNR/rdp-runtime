@@ -32,6 +32,26 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12'
+      - name: Pin Windows toolchain and vcpkg binary cache identity
+        id: toolchain
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'No supported Windows native toolchain' }
+          $cmake = cmake --version | Select-Object -First 1
+          $fingerprint = "$env:ImageOS|$env:ImageVersion|$env:RUNNER_ARCH|$vs|$cmake|10541e317a660f4165ba4ac2851ab54a8d4577b1|x64-windows|Release"
+          $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($fingerprint))).ToLowerInvariant()
+          "key=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          $binary = Join-Path $env:RUNNER_TEMP 'rdp-vcpkg-binaries'
+          New-Item -ItemType Directory -Path $binary -Force | Out-Null
+          "VCPKG_BINARY_SOURCES=clear;files,$binary,readwrite" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Restore only vcpkg dependency cache
+        id: vcpkg-dependencies
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ runner.temp }}/rdp-vcpkg-binaries
+          key: rdp-vcpkg-win-x64-v1-${{ steps.toolchain.outputs.key }}-${{ hashFiles('_yomori/winui3/native-deps/**') }}
       - name: Build original Yomori native runtime and run local smoke checks
         shell: pwsh
         run: |
@@ -42,6 +62,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Native ABI smoke failed' }
           python ./_yomori/winui3/tests/h264_decode_probe.py --dll "$work/native-out/freerdp3.dll"
           if ($LASTEXITCODE -ne 0) { throw 'Software decode smoke failed' }
+      - name: Save only vcpkg dependency cache
+        if: ${{ steps.vcpkg-dependencies.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/rdp-vcpkg-binaries
+          key: rdp-vcpkg-win-x64-v1-${{ steps.toolchain.outputs.key }}-${{ hashFiles('_yomori/winui3/native-deps/**') }}
       - name: Package one lockable candidate
         shell: pwsh
         run: |
@@ -55,32 +82,6 @@ jobs:
           }
           python -B runtime.py pack --yomori _yomori --mas _mas --native "$work/native-out" --bridge-lib $bridge --vcpkg-install "$work/vcpkg-installed/x64-windows" --out output/rdp-runtime-0.1.0-rc.1-win-x64.zip
           if ($LASTEXITCODE -ne 0) { throw 'Runtime producer rejected the candidate' }
-      - name: Verify both consumers against the same ZIP
-        shell: pwsh
-        run: |
-          $archive = (Resolve-Path 'output/rdp-runtime-0.1.0-rc.1-win-x64.zip').Path
-          $sha = (Get-Content 'output/rdp-runtime-0.1.0-rc.1-win-x64.zip.sha256').Split(' ')[0]
-          $tool = (Resolve-Path 'runtime.py').Path
-          $yp = (Resolve-Path 'patches/yomori-f25b298-opt-in.patch').Path
-          $mp = (Resolve-Path 'patches/auto-mas-7f295226-opt-in.patch').Path
-          git -C _yomori apply $yp
-          if ($LASTEXITCODE -ne 0) { throw 'Yomori patch does not apply' }
-          git -C _mas -c core.whitespace=cr-at-eol apply $mp
-          if ($LASTEXITCODE -ne 0) { throw 'AUTO-MAS patch does not apply' }
-          $root = (Resolve-Path '_yomori').Path
-          ./_yomori/winui3/tools/build_native.ps1 -OutDir "$root/experimental-native" -RdpRuntimeBundle $archive -RdpRuntimeSha256 $sha -RdpRuntimeTool $tool
-          $mw = Join-Path $env:RUNNER_TEMP 'mas-rdp-experimental-work'
-          $mo = Join-Path $env:RUNNER_TEMP 'mas-rdp-experimental-output'
-          ./_mas/native/local-rdp/build.ps1 -OutputDirectory $mo -WorkDirectory $mw -RdpRuntimeBundle $archive -RdpRuntimeSha256 $sha -RdpRuntimeTool $tool
-          $names = @('ycn_rdp.dll', 'freerdp3.dll', 'freerdp-client3.dll', 'winpr3.dll')
-          foreach ($name in $names) {
-            $yh = (Get-FileHash -LiteralPath (Join-Path "$root/experimental-native" $name)).Hash
-            $mh = (Get-FileHash -LiteralPath (Join-Path $mo $name)).Hash
-            if ($yh -ne $mh) { throw "Consumers don't share $name" }
-          }
-          if (-not (Test-Path -LiteralPath (Join-Path $mo 'auto-mas-local-rdp.exe') -PathType Leaf)) {
-            throw 'AUTO-MAS did not produce its host'
-          }
       - name: Encrypt the candidate for private handoff
         shell: pwsh
         env:
@@ -96,3 +97,33 @@ jobs:
             sealed-output/rdp-runtime.ciphertext
           if-no-files-found: error
           retention-days: 3
+      - name: Verify both consumers against the same ZIP
+        shell: pwsh
+        run: |
+          $archive = (Resolve-Path 'output/rdp-runtime-0.1.0-rc.1-win-x64.zip').Path
+          $sha = (Get-Content 'output/rdp-runtime-0.1.0-rc.1-win-x64.zip.sha256').Split(' ')[0]
+          $tool = (Resolve-Path 'runtime.py').Path
+          $yp = (Resolve-Path 'patches/yomori-f25b298-opt-in.patch').Path
+          $mp = (Resolve-Path 'patches/auto-mas-7f295226-opt-in.patch').Path
+          git -C _yomori apply --cached --3way $yp
+          if ($LASTEXITCODE -ne 0) { throw 'Yomori patch does not apply' }
+          git -C _yomori checkout-index -f -- winui3/tools/build_native.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Yomori patch materialization failed' }
+          git -C _mas -c core.whitespace=cr-at-eol apply --cached --3way $mp
+          if ($LASTEXITCODE -ne 0) { throw 'AUTO-MAS patch does not apply' }
+          git -C _mas checkout-index -f -- native/local-rdp/CMakeLists.txt native/local-rdp/build.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'AUTO-MAS patch materialization failed' }
+          $root = (Resolve-Path '_yomori').Path
+          ./_yomori/winui3/tools/build_native.ps1 -OutDir "$root/experimental-native" -RdpRuntimeBundle $archive -RdpRuntimeSha256 $sha -RdpRuntimeTool $tool
+          $mw = Join-Path $env:RUNNER_TEMP 'mas-rdp-experimental-work'
+          $mo = Join-Path $env:RUNNER_TEMP 'mas-rdp-experimental-output'
+          ./_mas/native/local-rdp/build.ps1 -OutputDirectory $mo -WorkDirectory $mw -RdpRuntimeBundle $archive -RdpRuntimeSha256 $sha -RdpRuntimeTool $tool
+          $names = @('ycn_rdp.dll', 'freerdp3.dll', 'freerdp-client3.dll', 'winpr3.dll')
+          foreach ($name in $names) {
+            $yh = (Get-FileHash -LiteralPath (Join-Path "$root/experimental-native" $name)).Hash
+            $mh = (Get-FileHash -LiteralPath (Join-Path $mo $name)).Hash
+            if ($yh -ne $mh) { throw "Consumers don't share $name" }
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $mo 'auto-mas-local-rdp.exe') -PathType Leaf)) {
+            throw 'AUTO-MAS did not produce its host'
+          }
