@@ -1,5 +1,3 @@
-# Temporary validation runner only; the AUTO-MAS fork cannot start its own Actions.
-# The pinned fork supplies the real composite build actions and original package steps.
 name: Validate AUTO-MAS fork with shared FreeRDP
 'on':
   push:
@@ -22,14 +20,14 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: AITNR/AUTO-MAS
-        ref: c1451d6e25ca14a2c361c09997463affed9cb517
+        ref: c4fa9370b846c395d3d25dbd975064871546bd70
         fetch-depth: 1
         persist-credentials: false
     - name: 固定本次构建的源码提交
       shell: pwsh
       run: |
         $sourceSha = (git rev-parse HEAD).Trim()
-        if ($sourceSha -cne 'c1451d6e25ca14a2c361c09997463affed9cb517') { throw 'The checkout differs from the pinned fork test commit.' }
+        if ($sourceSha -cne 'c4fa9370b846c395d3d25dbd975064871546bd70') { throw 'The checkout differs from the pinned fork test commit.' }
         Write-Host "Testing the fork commit $sourceSha on the organization validation runner."
         Add-Content -LiteralPath $env:GITHUB_ENV -Value "SOURCE_SHA=$sourceSha"
     - name: 生成产物名称
@@ -63,6 +61,19 @@ jobs:
         }
     - name: 构建并准备 Windows 解压包
       uses: ./.github/actions/build-windows-unpacked
+    - name: Locate and verify the exact shared runtime used by the candidate
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $lock = Get-Content -LiteralPath 'native/local-rdp/rdp-runtime.lock.json' -Raw | ConvertFrom-Json
+        $stage = Join-Path $env:RUNNER_TEMP "auto-mas-shared-rdp-$($lock.version)"
+        $bundle = Join-Path $stage 'rdp-runtime-win-x64.zip'
+        $tool = Join-Path $stage 'runtime.py'
+        if ((Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash -ine $lock.bundle.sha256) { throw 'Validation bundle SHA mismatch.' }
+        if ((Get-FileHash -LiteralPath $tool -Algorithm SHA256).Hash -ine $lock.tool.sha256) { throw 'Validation tool SHA mismatch.' }
+        Add-Content -LiteralPath $env:GITHUB_ENV -Value "MAS_SHARED_RDP_BUNDLE=$bundle"
+        Add-Content -LiteralPath $env:GITHUB_ENV -Value "MAS_SHARED_RDP_TOOL=$tool"
+        Add-Content -LiteralPath $env:GITHUB_ENV -Value "MAS_SHARED_RDP_SHA256=$($lock.bundle.sha256)"
     - name: 预置本次提交的后端仓库
       env:
         APP_VERSION: ${{ steps.metadata.outputs.version_tag }}
@@ -261,21 +272,18 @@ jobs:
         New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
         Move-Item -LiteralPath $env:PORTABLE_NAME -Destination $artifactDir
         Move-Item -LiteralPath 'AUTO-MAS-Setup.exe' -Destination (Join-Path $artifactDir $env:SETUP_NAME)
-    - name: Verify portable package and seal both fork test builds
+    - name: Verify all 13 portable DLLs and both package hashes
       env:
         PORTABLE_NAME: AUTO-MAS-${{ steps.metadata.outputs.version_tag }}-${{ steps.metadata.outputs.short_sha }}-x64.zip
         SETUP_NAME: AUTO-MAS-Setup-${{ steps.metadata.outputs.version_tag }}-${{ steps.metadata.outputs.short_sha }}-x64.exe
-        RECOVERY_PUBLIC_KEY: PFJTQUtleVZhbHVlPjxNb2R1bHVzPnhNSTVMb0xnbU8zOEliOEpzVEJqTUYrZElQTzB0ckZLNW8zVkk1WlZuMlE1djJRUGZrM0FFRHNBS3cvMTRIaXB0K2U4MFM0K3VxcU1DeEdGOVR6SDdta1haMXA5ZG40SDhyZjIxWXdyV2dsQStVZEppWDJLTjl2REkxVkgycUtJaGlvT3IxeXBEZkpRUituV2QzOVdsN3NaSnQ2ckpBcVFFeWxyZ0lHb2V2UDk3UFFEcEVZUFZHVnJaUk1PN0d5S01FUGNoaXZUYVhZcTY5UlNtVGpRcFdJTkorN1ZJUUphc3ZHQ1hXMFk5dUJJTG9lekpUbnVTVEVNT1FiTzh4bTVFY056c08vQ1g4RzhiRElyajU2dXU3cFVBMDdBYktNejdIbFhBLzNvVUNPUnIvUWxpZnNyd1BrSDVoV2lRMmpEcjBRRStXenRuZFVBMkRBQVVvaGVDZHFZNnBUUURSRW9paWRYZW1XdnYxQ2Q2cnRod3FDZ0ExYTljcU9wM01nYnpCZWg4N0hWYWlGU1paYVNJOGp5Rkg1S2RqaS9YSHVpWWxaRm52TmRNUjZtbnptcFhBWTgxRFNoSUI0SnR3VkZadjZFZ01ZMHI5VFZhY3p0MnZCdG5ZQUY2VW51SHNyb2hzZFBQc05OWmg3dWgxcDNqY25RSm8yR2JaOWErNzdyPC9Nb2R1bHVzPjxFeHBvbmVudD5BUUFCPC9FeHBvbmVudD48L1JTQUtleVZhbHVlPg==
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
         $toolsDir = Join-Path $env:RUNNER_TEMP 'mas-rc2-test-tooling'
-        $sealed = Join-Path $env:RUNNER_TEMP 'mas-rc2-sealed-packages'
-        New-Item -ItemType Directory -Path $toolsDir, $sealed | Out-Null
+        New-Item -ItemType Directory -Path $toolsDir | Out-Null
         $upstream = 'https://raw.githubusercontent.com/Yomori-core/rdp-runtime/47d5c4b1aa9d952ed85a2531f2b26eabc5511962/tools'
         $toolHashes = @{
           'verify-test-portable.py' = '043d1b5f9ef19f078e47ad648a9274f1c887119b091dd2eb568fa059deb49ec3'
-          'Seal-Test-Package.ps1' = 'c6ec3885246ae31c755c3eea3ecf8073eca4458596f8409eb4fab93da87eae71'
         }
         foreach ($name in $toolHashes.Keys) {
           $target = Join-Path $toolsDir $name
@@ -286,20 +294,8 @@ jobs:
         $installer = Join-Path $env:GITHUB_WORKSPACE "dist/ci-artifacts/$env:SETUP_NAME"
         python -B (Join-Path $toolsDir 'verify-test-portable.py') --runtime $env:MAS_SHARED_RDP_BUNDLE --sha256 $env:MAS_SHARED_RDP_SHA256 --package $portable --entry 'AUTO-MAS.exe'
         if ($LASTEXITCODE -ne 0) { throw 'The portable package differs from the locked FreeRDP release.' }
-        $names = @('AUTO-MAS-rc2-test-win-x64-portable.zip','AUTO-MAS-rc2-test-win-x64-setup.exe')
-        $files = @($portable, $installer)
-        for ($i = 0; $i -lt $names.Length; $i++) {
-          $sum = Join-Path $toolsDir ($names[$i]+'.sha256')
-          $hash = (Get-FileHash -LiteralPath $files[$i] -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -LiteralPath $sum -Value "$hash  $($names[$i])" -Encoding ascii
-          Write-Host "Verified package: $hash  $($names[$i])"
-          & (Join-Path $toolsDir 'Seal-Test-Package.ps1') -InputFile $files[$i] -ShaFile $sum -PublicKeyBase64 $env:RECOVERY_PUBLIC_KEY -Destination (Join-Path $sealed $names[$i])
+        foreach ($file in @($portable, $installer)) {
+          $item = Get-Item -LiteralPath $file
+          $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Verified package: SHA256=$hash; bytes=$($item.Length); name=$($item.Name)"
         }
-    - name: Upload only encrypted fork test builds
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-      with:
-        name: sealed-AUTO-MAS-fork-shared-rdp-rc2
-        path: ${{ runner.temp }}/mas-rc2-sealed-packages/**
-        if-no-files-found: error
-        retention-days: '7'
-        compression-level: '0'
